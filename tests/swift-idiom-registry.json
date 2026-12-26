@@ -850,7 +850,7 @@
  "hub_classes": {
   "AppController": 934,
   "BrowserController": 6922,
-  "DCMView": 9936,
+  "DCMView": 9933,
   "DicomDatabase": 1326,
   "ViewerController": 7123
  },

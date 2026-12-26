@@ -1213,7 +1213,7 @@ extension WebPortalConnection {
 
             let isStudyDeleted = study.isDeleted
 
-            _ = self.independentDicomDatabase?.save()
+            if let database = self.independentDicomDatabase, database.save() { DatabaseCleanupService.postRefreshNotifications(of: database) }
 
             return isStudyDeleted
         } else {

@@ -730,6 +730,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     }
 
     /// Puts the preview list on the image view, once for the thumbnails shown.
+    /// A row whose images were deleted while its thumbnails were made has
+    /// frames and no files: the preview is blank until the list is refreshed.
     private func showPreviewList() {
         guard !browser.horos_setDCMDone else { return }
         let outline = browser.horos_databaseOutline
@@ -744,7 +746,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
 
         HorosObjCException.synchronized(browser.horos_previewPixThumbnails) {
             let files = browser.imagesArray(row, preferredObject: SelectionImages.any) as NSArray?
-            browser.horos_imageView?.setPixels(browser.horos_previewPix, files: files, rois: nil,
+            let hasFiles = files?.count ?? 0 > 0
+            browser.horos_imageView?.setPixels(hasFiles ? browser.horos_previewPix : nil, files: files, rois: nil,
                                                firstImage: browser.horos_oMatrix?.selectedCell()?.tag ?? 0,
                                                level: CChar(UInt8(ascii: "i")), reset: true)
         }

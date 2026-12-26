@@ -675,7 +675,7 @@ final class DatabaseCleanupService: DatabaseCleaning, @unchecked Sendable {
             startQueuedDeletion()
 
             // refresh database
-            self.postDatabaseRefreshNotifications()
+            Self.postRefreshNotifications(of: database)
         }
         return false
     }
@@ -1033,7 +1033,7 @@ final class DatabaseCleanupService: DatabaseCleaning, @unchecked Sendable {
 
         if deletedStudies > 0 {
             // refresh database
-            self.postDatabaseRefreshNotifications()
+            Self.postRefreshNotifications(of: database)
         }
 
         NSLog("Info: done cleaning for space, %lld MB are free", free)
@@ -1203,10 +1203,13 @@ final class DatabaseCleanupService: DatabaseCleaning, @unchecked Sendable {
         return atomic
     }
 
+    /// Tells the browser and the viewers that rows of `database` were deleted
+    /// without them: by the cleaning, the web portal or an XML-RPC request.
     /// Cleaning runs on the import thread of the incoming folder too, and the
-    /// browser and the viewers that refresh on these notifications are stopped by
-    /// Swift when they are called off the main thread.
-    private func postDatabaseRefreshNotifications() {
+    /// others on threads of their own, and the ones that refresh on these
+    /// notifications are stopped by Swift when they are called off the main
+    /// thread. Sent after the save, it arrives once the main database has it.
+    static func postRefreshNotifications(of database: DicomDatabase) {
         let center = NotificationCenter.default
         for name in [Notification.Name._O2AddToDBAnyway, ._O2AddToDBAnywayComplete, .OsirixAddToDB, .OsirixAddToDBComplete] {
             if Thread.isMainThread {

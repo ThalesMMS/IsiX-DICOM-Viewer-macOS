@@ -12,7 +12,9 @@ StudyDeletion rule, over a Core Data store in memory and doubles of the rest.
 Checked with locked, free and mixed studies: what is left in the store, what
 the page says and what is logged; what the question at this Mac says, that it
 counts only the studies that go, and that there is none when every study is
-locked; and that free studies are still deleted by both.
+locked; that free studies are still deleted by both; and that the database
+window, which these deletions do not go through, is told to list its rows again
+once after a deletion that was saved, and not after one that was refused.
 """
 from pathlib import Path
 import re
@@ -84,6 +86,8 @@ final class DicomDatabase {
         managedObjectContext.persistentStoreCoordinator = coordinator
     }
     func save() -> Bool { (try? managedObjectContext.save()) != nil }
+    /// The refreshes asked for, by the rows still to be saved when they were.
+    var refreshes: [Bool] = []
     /// A study of two series.
     func study(_ name: String, locked: Bool?) -> DicomStudy {
         let study = NSEntityDescription.insertNewObject(forEntityName: "Study", into: managedObjectContext) as! DicomStudy
@@ -94,6 +98,10 @@ final class DicomDatabase {
         return study
     }
     func count(_ entity: String) -> Int { try! managedObjectContext.count(for: NSFetchRequest<NSManagedObject>(entityName: entity)) }
+}
+
+enum DatabaseCleanupService {
+    static func postRefreshNotifications(of database: DicomDatabase) { database.refreshes.append(database.managedObjectContext.hasChanges) }
 }
 
 func objcArg(_ object: Any?) -> CVarArg { "\(object ?? "")" as NSString }
@@ -154,6 +162,7 @@ MainActor.assumeIsolated {
         connection.asked = series ? study.series!.anyObject() as? DicomSeries : study
         let gone = connection.processDeleteObject("xid")
         let tokens = connection.response.tokens
+        check(database.refreshes == (locked == true ? [] : [false]), "portal: \(what): the list is told \(database.refreshes)")
         if locked == true {
             check(!gone && database.count("Study") == 1 && database.count("Series") == 2, "portal: \(what) was deleted")
             check(tokens.messages.isEmpty && tokens.errors.count == 1 && tokens.errors[0].contains("locked"), "portal: \(what): the page says \(tokens.messages + tokens.errors)")
@@ -172,6 +181,7 @@ MainActor.assumeIsolated {
         // A study found by itself and by one of its series counts once.
         let deleted = interface.deleting(studies + [studies[0].series!.anyObject()!], in: database)
         check(deleted == (question != nil), "FindObject, \(kept): answered \(deleted)")
+        check(database.refreshes == (question == nil ? [] : [false]), "FindObject, \(kept): the list is told \(database.refreshes)")
         check(database.count("Study") == locks.filter { $0 == true }.count, "FindObject, \(kept): \(database.count("Study")) studies are left")
         check(HorosAlertPanel.messages.count == (question == nil ? 0 : 1), "FindObject, \(kept): \(HorosAlertPanel.messages.count) questions")
         if let (goes, stays) = question, let message = HorosAlertPanel.messages.first {

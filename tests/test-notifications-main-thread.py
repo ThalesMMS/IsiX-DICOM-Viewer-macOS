@@ -7,8 +7,9 @@ so they post on the main thread:
 
 - RetrieveViewing.notify, whose state changes on transfer, import and viewer
   threads (observed by ViewerController.retrieveViewingStateChanged:).
-- The refresh notifications of DicomDatabase cleaning, which also runs on the
-  import thread of the incoming folder (observed by the browser and viewers).
+- The refresh notifications of a DicomDatabase that lost rows. Its cleaning also
+  runs on the import thread of the incoming folder, and the web portal and
+  XML-RPC delete on theirs (observed by the browser and viewers).
 - DCMNetServicesDidChange of DICOMNodeService, posted from NetService
   callbacks (observed by the send window).
 - WebPortalUsernameChanged of WebPortalUser, posted when the page of an account
@@ -61,8 +62,8 @@ clean = read('Horos/Sources/DatabaseCleanupService.swift')
 direct = re.findall(r'NotificationCenter\.default\.post\(name: \.(?:_O2AddToDBAnyway|_O2AddToDBAnywayComplete|OsirixAddToDB|OsirixAddToDBComplete)\b', clean)
 if direct:
     failures.append(f'DicomDatabase cleaning posts {len(direct)} refresh notification(s) on the calling thread')
-refresh = body(clean, 'func postDatabaseRefreshNotifications(')
-if not posts_on_main(refresh) or clean.count('self.postDatabaseRefreshNotifications()') < 2:
+refresh = body(clean, 'static func postRefreshNotifications(')
+if not posts_on_main(refresh) or clean.count('Self.postRefreshNotifications(of: database)') < 2:
     failures.append('DicomDatabase cleaning does not post its refresh notifications on the main thread')
 
 node = read('Horos/Sources/DICOMNodeService.swift')

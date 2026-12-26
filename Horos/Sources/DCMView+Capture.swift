@@ -826,14 +826,10 @@ extension DCMView {
     @objc(imageObj)
     public dynamic func imageObj() -> DicomImage! {
         self.warnIfNotOnMainThread()
-        let files = self.horos_dcmFilesList
-        let curImage = Int(self.horos_curImage)
-        if curImage >= 0 && curImage < files?.count ?? 0 {
-            return files?.object(at: curImage) as? DicomImage
-        }
+        if let image = self.listedImage(at: Int(self.horos_curImage)) { return image }
         let index = self.indexOfShownPix()
-        if index != NSNotFound && files?.count ?? 0 == self.horos_dcmPixList?.count ?? 0 {
-            return files?.object(at: index) as? DicomImage
+        if index != NSNotFound && self.horos_dcmFilesList?.count ?? 0 == self.horos_dcmPixList?.count ?? 0 {
+            return self.listedImage(at: index)
         }
         return self.curDCM?.imageObj()
     }
@@ -841,14 +837,10 @@ extension DCMView {
     @objc(seriesObj)
     public dynamic func seriesObj() -> DicomSeries! {
         self.warnIfNotOnMainThread()
-        let files = self.horos_dcmFilesList
-        let curImage = Int(self.horos_curImage)
-        if curImage >= 0 && curImage < files?.count ?? 0 {
-            return (files?.object(at: curImage) as? DicomImage)?.series
-        }
+        if let image = self.listedImage(at: Int(self.horos_curImage)) { return image.series }
         let index = self.indexOfShownPix()
         if index != NSNotFound {
-            return (files?.object(at: index) as? DicomImage)?.series
+            return self.listedImage(at: index)?.series
         }
         return self.curDCM?.seriesObj()
     }
@@ -856,14 +848,10 @@ extension DCMView {
     @objc(studyObj)
     public dynamic func studyObj() -> DicomStudy! {
         self.warnIfNotOnMainThread()
-        let files = self.horos_dcmFilesList
-        let curImage = Int(self.horos_curImage)
-        if curImage >= 0 && curImage < files?.count ?? 0 {
-            return (files?.object(at: curImage) as? DicomImage)?.series?.study
-        }
+        if let image = self.listedImage(at: Int(self.horos_curImage)) { return image.series?.study }
         let index = self.indexOfShownPix()
         if index != NSNotFound {
-            return (files?.object(at: index) as? DicomImage)?.series?.study
+            return self.listedImage(at: index)?.series?.study
         }
         return self.curDCM?.studyObj()
     }
@@ -874,6 +862,15 @@ extension DCMView {
         guard let list = self.horos_dcmPixList else { return 0 }
         guard let pix = self.curDCM else { return NSNotFound }
         return list.index(of: pix)
+    }
+
+    /// The database image at `index` of the files of the view; nil when they end
+    /// before it: a study deleted while it is shown has pixels and no files. The
+    /// list may be a Swift array, which ends the application when read past its
+    /// end instead of raising.
+    private func listedImage(at index: Int) -> DicomImage? {
+        let files = self.horos_dcmFilesList
+        return SeriesDisplay.listedIndex(index, count: files?.count ?? 0).flatMap { files?.object(at: $0) as? DicomImage }
     }
 
     private func warnIfNotOnMainThread() {

@@ -499,7 +499,7 @@ extension XMLRPCInterface {
         for study in studies {
             database.managedObjectContext.delete(study)
         }
-        _ = database.save()
+        if database.save() { DatabaseCleanupService.postRefreshNotifications(of: database) }
         return true
     }
 
