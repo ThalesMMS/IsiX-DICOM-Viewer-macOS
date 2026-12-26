@@ -15,12 +15,9 @@ from pathlib import Path
 import subprocess,tempfile,zipfile,sys
 root=Path(__file__).resolve().parents[1]
 s=(root/'Horos/Sources/DICOMFolderExport.swift').read_text()
-# The export packs all its patient folders into one archive, not one per folder.
-call='try Self.archive(patientFolders, to: publication.staging.appendingPathComponent(output).path'
-assert call in s, 'the export no longer packs its patient folders into one archive'
-packing=s[s.rindex('if encryptExport && !exportAborted',0,s.index(call)):s.index(call)]
-assert 'for ' not in packing, 'the export still packs each patient folder on its own'
-assert 'hidingNames: true' in s[s.index(call):s.index(call)+400], 'the names of the patients can be read in the archive of the export'
+# The legacy multi-item selector still takes a single destination. The panel
+# chooses its groups before invoking the same archive routine for each.
+assert 'oneZIPPerPatient: folderOptionsView?.oneZIPPerPatient' in s, 'the panel grouping is ignored'
 archive=s[s.index('    // MARK: Archive\n'):s.index('    // MARK: Messages\n')]
 progress=s[s.index('/// The window of an archive made on the main thread.'):]
 harness=r'''
@@ -111,7 +108,7 @@ int main(int argc,char **argv){@autoreleasepool{
   BOOL sourceRemains=[[NSFileManager defaultManager] fileExistsAtPath:file];
   if(sourceRemains!=(scenario!=1 && scenario!=5)) {fputs("FAIL source preservation\n",stderr);return 1;}
  }
- // Several patient folders of one export go into one archive.
+ // Several folders passed to the selector go into its one destination.
  NSMutableArray *patients=[NSMutableArray array];
  for(NSString *name in @[@"SMITH", @"SMITH_2"]) {
   NSString *folder=[root stringByAppendingPathComponent:name];
@@ -182,7 +179,7 @@ with tempfile.TemporaryDirectory(prefix='horos-zip-result-') as folder:
    assert z.read(name,pwd=b'synthetic-password')==b'synthetic archive bytes', name
    assert z.getinfo(name).flag_bits & 1
  assert not (p/'files'/'split.zip').exists()
- print('PASS: the patient folders of one export share one encrypted archive; items from different directories are refused')
+ print('PASS: the multi-item selector writes one encrypted archive and refuses items from different directories')
  import io
  with zipfile.ZipFile(p/'files'/'Images.zip') as outer:
   assert outer.namelist()==['Images.zip'], outer.namelist()

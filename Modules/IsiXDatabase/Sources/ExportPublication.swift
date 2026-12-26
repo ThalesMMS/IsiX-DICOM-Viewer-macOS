@@ -482,6 +482,56 @@ public struct CropExportResult {
     }
 }
 
+/// A selection may contain several folders for the same patient, or two
+/// patients whose folder names needed the same spelling. Use the database
+/// identity for grouping and the assigned paths only for naming the archives.
+public struct DICOMExportArchives {
+    private let perPatient: Bool
+    private var indices: [String: Int] = [:]
+    private var groups: [[String]] = []
+
+    public init(perPatient: Bool) {
+        self.perPatient = perPatient
+    }
+
+    /// Called once for each distinct folder in selection order.
+    public mutating func add(folder: String, patient: String) {
+        let key = perPatient ? patient : ""
+        if let index = indices[key] {
+            groups[index].append(folder)
+        } else {
+            indices[key] = groups.count
+            groups.append([folder])
+        }
+    }
+
+    /// Write one archive at a time. The caller publishes the entire batch
+    /// only after all archives are complete and no other files are staged.
+    public func stage(in publication: ExportPublication, combinedPath: ([String]) -> String,
+                      cancelled: () -> Bool, write: ([String], String) throws -> Void) throws {
+        let files = FileManager.default
+        var outputs = Set<String>()
+        for folders in groups {
+            guard !cancelled() else { throw CocoaError(.userCancelled) }
+            let path = perPatient ? folders[0] + ".zip" : combinedPath(folders)
+            let name = (path as NSString).lastPathComponent
+            var output = name
+            var number = 2
+            while try files.fileExists(atPath: publication.destinationForItem(named: output).path)
+                || files.fileExists(atPath: publication.staging.appendingPathComponent(output).path) {
+                output = (name as NSString).deletingPathExtension + " " + String(number) + ".zip"
+                number += 1
+            }
+            try write(folders, publication.staging.appendingPathComponent(output).path)
+            outputs.insert(output)
+        }
+        guard !outputs.isEmpty, outputs.count == groups.count,
+              try Set(files.contentsOfDirectory(atPath: publication.staging.path)) == outputs else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+    }
+}
+
 /// One directory per patient even if two names share a spelling on disk.
 /// The key is local to the export and is never written into a path.
 public struct MediaPatientFolders {

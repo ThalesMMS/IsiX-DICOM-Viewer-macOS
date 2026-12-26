@@ -13,6 +13,11 @@ The DICOM files, SR and PDF included, are synthetic property lists: their
 reader, the tag editor, the SR writer, the conversion to PDF and the indexer
 are stand-ins, the last filing by Study Instance UID, as the application's does.
 
+- studies of different patients cannot be merged before unification. A direct
+  action leaves viewers open and the database and files untouched, including
+  when a selected series belongs to the other patient;
+- a selection with a single patient identity skips the unification dialog
+  and leaves viewers open, including after unification in the index alone;
 - one study has a report, whichever stays: the merged study opens it, its
   archive is the only one and holds it, and archiving it again after an edit
   writes that same file, in the same study, also when the merge changed the
@@ -67,6 +72,8 @@ are stand-ins, the last filing by Study Instance UID, as the application's does.
 - the merged study has the modalities of all its series, a CT with a PET and a
   dose report that takes images included, and the earliest date of the studies,
   whichever stays; a merge that is not saved leaves both as they were;
+- series selected in the list or through thumbnails must have one patient
+  before the question and when the user confirms the merge;
 - merging a series of a study with one of another takes the ROIs of its images
   along, and no others; a study left without images goes, and the one that
   stays takes its report, lock, albums, note and ROIs, with the question about
@@ -630,8 +637,10 @@ let HorosAlertDefaultResponse = 1, HorosAlertAlternateResponse = 0, HorosAlertOt
     static var answers: [Int] = []
     static var questions: [String] = []
     static var errors: [String] = []
+    static var whileAsking: (() -> Void)?
     @discardableResult static func runInformational(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
         questions.append(message)
+        whileAsking?()
         return answers.removeFirst()
     }
     @discardableResult static func runCritical(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
@@ -643,7 +652,8 @@ extension UserDefaults {
     static func dateFormatter() -> DateFormatter? { let made = DateFormatter(); made.dateFormat = "yyyy"; made.timeZone = TimeZone(identifier: "UTC"); return made }
 }
 enum ViewerController {
-    static func closeAllWindows() {}
+    @MainActor static var closes = 0
+    @MainActor static func closeAllWindows() { closes += 1 }
     static func volumeLengthArchiveROIs(atPath path: String?) -> [Any] { ROI.unarchive(SRAnnotation.roi(fromDICOM: path)) }
     static func areROIsArraysIdentical(_ one: NSArray, with other: NSArray) -> Bool { ROI.archive(one as! [Any]) == ROI.archive(other as! [Any]) }
 }
@@ -679,7 +689,7 @@ enum OutlineSelectionRestore { static func select(_ item: Any?, in outline: MyOu
     var horos_matrixViewArray: [Any]?
     var horos_oMatrix: NSMatrix?
     let horos_reportFilesToCheck: OpenReports? = OpenReports()
-    func studyOfRow(_ item: Any?) -> Any? { item }
+    func studyOfRow(_ item: Any?) -> Any? { (item as? DicomSeries)?.study ?? item }
     func outlineViewRefresh() {}
     func refreshMatrix(_ sender: Any?) {}
     func refreshPACSOnDemandResults(_ sender: Any?) {}
@@ -770,6 +780,32 @@ let files = FileManager.default
         try! files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 10_000 + edits)], ofItemAtPath: path)
     }
     var studies: [DicomStudy] { try! context.fetch(NSFetchRequest<DicomStudy>(entityName: "Study")) }
+    func expectMergeRefused(_ selection: [NSObject]) {
+        browser.horos_databaseOutline!.studies = selection
+        let closes = ViewerController.closes
+        HorosAlertPanel.answers = [cancel]
+        StudyMergeJob(browser: browser).mergeSelectedStudies()
+        check(HorosAlertPanel.questions.isEmpty && ViewerController.closes == closes, "a refused merge asked or closed a viewer")
+    }
+    func expectNoUnification(_ selection: [NSObject]) {
+        browser.horos_databaseOutline!.studies = selection
+        browser.horos_databaseOutline!.destination = 0
+        let closes = ViewerController.closes
+        HorosAlertPanel.answers = [cancel]
+        StudyMergeJob(browser: browser).unifySelectedStudies()
+        check(HorosAlertPanel.answers == [cancel] && ViewerController.closes == closes,
+              "a single identity prompted for unification or closed a viewer")
+    }
+    /// Unify the index first, leaving the original files for a later merge.
+    func unify(_ studies: [DicomStudy], keeping destination: Int) {
+        browser.horos_databaseOutline!.studies = studies
+        browser.horos_databaseOutline!.destination = destination
+        HorosAlertPanel.answers = [only]
+        StudyMergeJob(browser: browser).unifySelectedStudies()
+        check(HorosAlertPanel.answers.isEmpty && studies.allSatisfy {
+            PatientIdentityChoice.study($0, hasIdentityOf: studies[destination])
+        }, "unification did not give the studies one identity")
+    }
     /// Merges the studies into the one at `destination`, with the answers given.
     func merge(_ studies: [DicomStudy], into destination: Int, _ answers: Int...) {
         browser.horos_databaseOutline!.studies = studies
@@ -1094,11 +1130,61 @@ do {
     w.merge([w.studies[0], w.study("1.2.3")], into: 0, only)
     check(DicomStudy.annotationsArchived.count == 1, "the annotations SR of another study can be read for those of this one")
 }
+do {
+    let w = World("Unification of studies and series with one identity")
+    let a = w.study("1.2.1"), b = w.study("1.2.2"), c = w.study("1.2.3", id: "43")
+    let first = a.allImages[0].series!, second = w.series(2, of: a), third = b.allImages[0].series!
+    try! w.context.save()
+    w.expectNoUnification([a])
+    w.expectNoUnification([a, b])
+    w.expectNoUnification([a, first])
+    w.expectNoUnification([first, second])
+    w.expectNoUnification([first, third])
+    w.expectNoUnification([first, b, second])
+    check(!w.context.hasChanges && w.studies.count == 3, "an unnecessary unification changed the database")
+    let different = c.allImages[0].series!
+    w.browser.horos_databaseOutline!.studies = [a, third, different]
+    HorosAlertPanel.answers = [only]
+    StudyMergeJob(browser: w.browser).unifySelectedStudies()
+    check(HorosAlertPanel.answers.isEmpty && c.patientID == a.patientID, "the last series needed unification")
+    w.expectNoUnification([a, third, different])
+    w.expectNoUnification([first, different])
+}
+do {
+    let w = World("Mixed patients in the study list")
+    let a = w.study("1.2.1"), b = w.study("1.2.2"), c = w.study("1.2.3", id: "43")
+    let series = c.allImages[0].series!
+    let paths = [a, b, c].map { $0.allImages[0].completePath()! }
+    let original = paths.map { files.contents(atPath: $0) }
+    w.expectMergeRefused([a, c])
+    w.expectMergeRefused([a, b, c])
+    w.expectMergeRefused([series, b])
+    w.expectMergeRefused([a, b, series])
+    w.expectMergeRefused([a, a.allImages[0].series!])
+    w.expectMergeRefused([a, NSNull(), b])
+    check(!w.context.hasChanges && w.studies.count == 3 && c.patientID == "43", "a refused merge changed the index")
+    check(paths.map { files.contents(atPath: $0) } == original, "a refused merge changed the files")
+    w.unify([a, b, c], keeping: 1)
+    w.browser.horos_databaseOutline!.studies = [a, b, series]
+    HorosAlertPanel.answers = [only]
+    StudyMergeJob(browser: w.browser).mergeSelectedStudies()
+    check(w.studies == [b] && b.allImages.count == 3, "the unified series did not bring its study")
+}
+do {
+    let w = World("The identity changes during confirmation")
+    let a = w.study("1.2.1"), b = w.study("1.2.2")
+    HorosAlertPanel.whileAsking = { b.patientID = "43" }
+    w.merge([a, b], into: 0, only)
+    HorosAlertPanel.whileAsking = nil
+    check(w.studies.count == 2, "confirmation allowed a merge across patients")
+}
 for (way, answers) in ways {
-    let w = World("\(way), two patients")
+    let w = World("\(way), two patients unified before merging")
     let a = w.study("1.2.1", patient: "ROE JOHN"), b = w.study("1.2.2")
     a.comment = "left"
     try! w.context.save()
+    w.expectMergeRefused([a, b])
+    w.unify([a, b], keeping: 1)
     w.merge([a, b], into: 1, way: answers)
     check(b.comment == "left" && DicomStudy.annotationsArchived.count == 1, "archived \(DicomStudy.annotationsArchived)")
 }
@@ -1108,6 +1194,10 @@ for births in [["19600101", nil], [nil, "19600101"], ["19600101", "19700101"], [
     let w = World("Database & DICOM, born \(births.map { $0 ?? "-" })")
     let moving = w.study("1.2.1", birth: births[0]), kept = w.study("1.2.2", birth: births[1]), image = moving.allImages[0]
     let uid = kept.patientUID!
+    if births[0] != births[1] {
+        w.expectMergeRefused([moving, kept])
+        w.unify([moving, kept], keeping: 1)
+    }
     w.merge([moving, kept], into: 1, both, HorosAlertDefaultResponse)
     func filed(_ what: String) {
         let files = kept.allImages.map { File.read($0.completePath())! }
@@ -1153,12 +1243,8 @@ for merges in [false, true] {
     let w = World("\(merges ? "Merge" : "Unify") in the index alone, then ROIs and a merge of the files")
     let study = w.study("1.2.1", patient: "DOE J", birth: "19500101"), chosen = w.study("1.2.2", birth: "19800101"), image = study.allImages[0]
     let filed = merges ? chosen : study, before = files.contents(atPath: image.completePath())
-    if merges { w.merge([study, chosen], into: 1, only) } else {
-        w.browser.horos_databaseOutline!.studies = [study, chosen]
-        w.browser.horos_databaseOutline!.destination = 1
-        HorosAlertPanel.answers = [only]
-        StudyMergeJob(browser: w.browser).unifySelectedStudies()
-    }
+    w.unify([study, chosen], keeping: 1)
+    if merges { w.merge([study, chosen], into: 1, only) }
     let count = w.studies.count
     for rois in ["drawn after", "changed"] {
         check(w.draw([rois], on: image) && w.rois(filed) == [image.sopInstanceUID(): [rois]] && w.studies.count == count,
@@ -1167,6 +1253,7 @@ for merges in [false, true] {
     check(files.contents(atPath: image.completePath()) == before, "the file of the image changed")
     guard !merges else { continue }
     let other = w.study("1.2.3", patient: "ROE", birth: nil), moved = other.allImages[0]
+    w.unify([other, study], keeping: 1)
     w.merge([other, study], into: 1, both, HorosAlertDefaultResponse)
     check(File.patientUID(File.read(moved.completePath())!) == study.patientUID, "the merged file is of \(File.patientUID(File.read(moved.completePath())!))")
 }
@@ -1179,7 +1266,10 @@ for capitalizes in [false, true] {
             let study = w.study("1.2.1", patient: "SOUZA^ANA"), chosen = w.study("1.2.2", patient: "SILVA^Joao CARLOS"), image = study.allImages[0]
             let filed = merges ? chosen : study
             capitalizesNames = capitalizes
-            if merges { w.merge([study, chosen], into: 1, way: answers) } else {
+            if merges {
+                w.unify([study, chosen], keeping: 1)
+                w.merge([study, chosen], into: 1, way: answers)
+            } else {
                 w.browser.horos_databaseOutline!.studies = [study, chosen]
                 w.browser.horos_databaseOutline!.destination = 1
                 HorosAlertPanel.answers = answers
@@ -1217,22 +1307,18 @@ for merges in [false, true] {
         let w = World("DICOM PDF after \(merges ? "a merge" : "a unification") in the index alone, born \(births.map { $0 ?? "-" })")
         let study = w.study("1.2.1", report: "THE FIRST", patient: "DOE^J", birth: births[0]), chosen = w.study("1.2.2", patient: "DOE^JANE", birth: births[1])
         let filed = merges ? chosen : study
+        w.unify([study, chosen], keeping: 1)
         if merges {
             // The file copied is the one of the study that is gone.
             w.merge([study, chosen], into: 1, only)
             for image in chosen.allImages where File.read(image.completePath())!["patient"] as? String == "DOE^JANE" { w.context.delete(image.series) }
             try! w.context.save()
-        } else {
-            w.browser.horos_databaseOutline!.studies = [study, chosen]
-            w.browser.horos_databaseOutline!.destination = 1
-            HorosAlertPanel.answers = [only]
-            StudyMergeJob(browser: w.browser).unifySelectedStudies()
         }
         let count = w.studies.count, file = w.reportPDF(of: filed)!
         check(filed.pdfs == ["PDF of THE FIRST"] && w.studies.count == count, "the study holds the PDFs \(filed.pdfs), \(w.studies.count) studies in the list, not \(count)")
         check(file["patient"] as? String == "DOE^JANE" && file["birth"] as? String == births[1] && file["study"] as? String == filed.studyInstanceUID, "the PDF says \(file)")
 
-        let other = w.study("1.2.3", report: "THE SECOND")
+        let other = w.study("1.2.3", report: "THE SECOND", patient: "DOE^JANE", birth: births[1])
         w.merge([filed, other], into: 1, only)
         check(HorosAlertPanel.errors.isEmpty && other.pdfs == ["PDF of THE FIRST", "PDF of THE FIRST"], "the next merge: \(HorosAlertPanel.errors), PDFs \(other.pdfs)")
     }
@@ -1337,6 +1423,7 @@ for latestFirst in [false, true] {
         // The own file is neither the first nor the last.
         let before = w.study("1.2.1"), kept = w.study("1.2.2", patient: "ROE^ANN"), after = w.study("1.2.3"), moving = w.study("1.2.4", patient: "POE^SAM")
         let file = moving.allImages[0].completePath()!
+        w.unify([before, kept, after, moving], keeping: 1)
         w.merge([before, kept, after], into: 1, only)
         if !own {
             for image in kept.allImages where File.read(image.completePath())!["study"] as? String == "1.2.2" { w.context.delete(image.series) }
@@ -1438,6 +1525,54 @@ for destination in [0, 1] {
 
 // --- series of two studies ---
 let ok = HorosAlertDefaultResponse
+do {
+    let w = World("Series from different patients in the list")
+    let a = w.study("1.2.1"), b = w.study("1.2.2", id: "43")
+    let first = a.allImages[0], second = b.allImages[0], other = w.series(2, of: a)
+    try! w.context.save()
+    w.expectMergeRefused([first.series!, second.series!])
+    w.expectMergeRefused([first.series!, second.series!, other])
+    check(!w.context.hasChanges && w.studies.count == 2 && first.series.study === a && second.series.study === b,
+          "a refused series merge moved images or changed the index")
+    w.browser.horos_databaseOutline!.studies = [first.series!, second.series!]
+    w.browser.horos_databaseOutline!.destination = 1
+    HorosAlertPanel.answers = [only]
+    StudyMergeJob(browser: w.browser).unifySelectedStudies()
+    check(a.patientID == "43" && w.studies.count == 2, "unification did not act on both parent studies")
+    w.mergeSeries([first.series, second.series], ok)
+    check(first.series === second.series && other.study === a && w.studies.count == 2, "the unified series could not merge")
+}
+do {
+    let w = World("Thumbnails and placeholders from different patients")
+    let a = w.study("1.2.1"), b = w.study("1.2.2", patient: "ROE JOHN")
+    let first = a.allImages[0], second = b.allImages[0]
+    let matrix = NSMatrix(frame: .zero, mode: .listModeMatrix, prototype: NSButtonCell(), numberOfRows: 1, numberOfColumns: 3)
+    for (cell, tag) in zip(matrix.cells, [0, -1000, 1]) { cell.tag = tag }
+    matrix.selectAll(nil)
+    w.browser.horos_oMatrix = matrix
+    let job = StudyMergeJob(browser: w.browser), closes = ViewerController.closes
+    for rows: [Any] in [[], [first], [first, first.series!], [first, second.series!]] {
+        w.browser.horos_matrixViewArray = rows
+        HorosAlertPanel.answers = [cancel]
+        job.mergeSelectedThumbnails()
+        check(HorosAlertPanel.questions.isEmpty && ViewerController.closes == closes, "a refused thumbnail merge asked or closed a viewer")
+    }
+    check(!w.context.hasChanges && first.series.study === a && second.series.study === b, "a refused thumbnail merge moved images")
+    w.unify([a, b], keeping: 1)
+    HorosAlertPanel.answers = [ok]
+    job.mergeSelectedThumbnails()
+    check(HorosAlertPanel.answers.isEmpty && first.series === second.series && w.studies.count == 1,
+          "the unified thumbnails did not merge across a placeholder")
+}
+do {
+    let w = World("Patient changed while confirming a series merge")
+    let a = w.study("1.2.1"), b = w.study("1.2.2")
+    let first = a.allImages[0], second = b.allImages[0]
+    HorosAlertPanel.whileAsking = { b.patientID = "43" }
+    w.mergeSeries([first.series, second.series], ok)
+    HorosAlertPanel.whileAsking = nil
+    check(w.studies.count == 2 && first.series !== second.series, "confirmation allowed a series merge across patients")
+}
 do {
     let w = World("the only series of a study, into one of another")
     let a = w.study("1.2.1", report: "THE REPORT"), b = w.study("1.2.2"), moved = a.allImages.first { $0.series.name == "CT" }!, own = b.allImages[0]

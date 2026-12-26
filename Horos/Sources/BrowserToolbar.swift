@@ -119,6 +119,12 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
     func selectedCount() -> Int { selection.count }
     func selectedType(at position: Int) -> Any? { object(at: position)?.value(forKey: "type") }
     func selectedLocked(at position: Int) -> Any? { object(at: position)?.value(forKey: "lockedStudy") }
+    func selectedStudiesCanMerge() -> Bool {
+        browser.merging.studiesForMerge(selection.indices.map(object(at:))) != nil
+    }
+    func selectedStudiesNeedUnification() -> Bool {
+        browser.merging.studiesForUnification(selection) != nil
+    }
     func databaseIsLocal() -> Bool { browser.horos_databaseIvar?.isLocal() ?? false }
     func databaseIsReadOnly() -> Bool { browser.horos_databaseIvar?.isReadOnly ?? false }
 
@@ -160,7 +166,10 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
     func isListMenuItem() -> Bool { item.menu === browser.horos_databaseOutline?.menu }
     func firstResponderIsList() -> Bool { browser.window?.firstResponder === browser.horos_databaseOutline }
     func firstResponderIsHistory() -> Bool { browser.window?.firstResponder === browser.horos_comparativeTable }
-    func selectedThumbnailCount() -> Int { browser.horos_oMatrix?.selectedCells.count ?? 0 }
+    func selectedSeriesCanMerge(fromThumbnails: Bool) -> Bool {
+        let rows: [Any?] = fromThumbnails ? browser.merging.selectedThumbnailRows() : selection.indices.map(object(at:))
+        return browser.merging.seriesForMerge(rows) != nil
+    }
     func itemTag() -> Int { item.tag }
     func annotationsMode() -> Int { preferences[ViewerPreferences.annotations] }
 }

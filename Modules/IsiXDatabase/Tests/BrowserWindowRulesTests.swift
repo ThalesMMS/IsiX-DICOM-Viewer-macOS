@@ -14,6 +14,10 @@ import Testing
 
 private struct Facts: BrowserMenuFacts {
     var rows: [(type: Any?, locked: Any?)] = []
+    var mergeableStudies = false
+    var mergeableSeries = false
+    var mergeableThumbnails = false
+    var differentPatients = false
     var local = true
     var readOnly = false
     var thumbnailItem = false
@@ -25,6 +29,8 @@ private struct Facts: BrowserMenuFacts {
     func selectedCount() -> Int { rows.count }
     func selectedType(at position: Int) -> Any? { rows[position].type }
     func selectedLocked(at position: Int) -> Any? { rows[position].locked }
+    func selectedStudiesCanMerge() -> Bool { mergeableStudies }
+    func selectedStudiesNeedUnification() -> Bool { differentPatients }
     func databaseIsLocal() -> Bool { local }
     func databaseIsReadOnly() -> Bool { readOnly }
     func firstSelectedHasItem() -> Bool { !rows.isEmpty }
@@ -40,12 +46,48 @@ private struct Facts: BrowserMenuFacts {
     func isListMenuItem() -> Bool { listItem }
     func firstResponderIsList() -> Bool { listResponder }
     func firstResponderIsHistory() -> Bool { false }
-    func selectedThumbnailCount() -> Int { 0 }
+    func selectedSeriesCanMerge(fromThumbnails: Bool) -> Bool { fromThumbnails ? mergeableThumbnails : mergeableSeries }
     func itemTag() -> Int { tag }
     func annotationsMode() -> Int { annotations }
 }
 
 struct BrowserWindowRulesTests {
+    @Test func seriesMergeChecksTheSelectionOfItsOwnMenu() {
+        let series: (type: Any?, locked: Any?) = ("Series", nil)
+        var facts = Facts(rows: [series, series], mergeableThumbnails: true, differentPatients: true)
+        #expect(BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: facts)
+                == .init(enabled: false, title: .mergeSelectedSeries))
+        #expect(BrowserMenuValidation.validate(action: "unifyStudies:", containsDistantStudy: false, facts: facts).enabled)
+        #expect(BrowserMenuValidation.validate(action: "mergeSeries:", containsDistantStudy: false, facts: facts).enabled)
+        facts.mergeableSeries = true
+        facts.mergeableThumbnails = false
+        facts.differentPatients = false
+        #expect(!BrowserMenuValidation.validate(action: "unifyStudies:", containsDistantStudy: false, facts: facts).enabled)
+        #expect(BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: facts)
+                == .init(enabled: true, title: .mergeSelectedSeries))
+        #expect(!BrowserMenuValidation.validate(action: "mergeSeries:", containsDistantStudy: false, facts: facts).enabled)
+    }
+
+    @Test func studyMergeAndUnificationRequireDifferentSelections() {
+        let study: (type: Any?, locked: Any?) = ("Study", nil)
+        let series: (type: Any?, locked: Any?) = ("Series", nil)
+        for rows in [[study, study], [study, series], [series, study, study]] {
+            var facts = Facts(rows: rows)
+            #expect(!BrowserMenuValidation.validate(action: "unifyStudies:", containsDistantStudy: false, facts: facts).enabled)
+            facts.differentPatients = true
+            #expect(BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: facts)
+                    == .init(enabled: false, title: .mergeSelectedStudies))
+            #expect(BrowserMenuValidation.validate(action: "unifyStudies:", containsDistantStudy: false, facts: facts).enabled)
+            #expect(!BrowserMenuValidation.validate(action: "unifyStudies:", containsDistantStudy: true, facts: facts).enabled)
+            facts.differentPatients = false
+            facts.mergeableStudies = true
+            #expect(!BrowserMenuValidation.validate(action: "unifyStudies:", containsDistantStudy: false, facts: facts).enabled)
+            #expect(BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: facts)
+                    == .init(enabled: true, title: .mergeSelectedStudies))
+            #expect(!BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: true, facts: facts).enabled)
+        }
+    }
+
     /// Asked by the menus and by the toolbar, whose Anonymize stayed enabled in a shared database.
     @Test func anonymizingNeedsALocalDatabase() {
         let study: (type: Any?, locked: Any?) = ("Study", NSNumber(value: false))
@@ -67,8 +109,8 @@ struct BrowserWindowRulesTests {
         #expect(!BrowserMenuValidation.validate(action: "importSurgicalProcedureLog:", containsDistantStudy: false, facts: Facts(readOnly: true)).enabled)
         #expect(!BrowserMenuValidation.validate(action: "importSurgicalProcedureLog:", containsDistantStudy: false, facts: Facts(local: false)).enabled)
 
-        let merge = BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: Facts(rows: [series, series]))
-        #expect(merge == .init(enabled: true, title: .mergeSelectedSeries))
+        let merge = BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: Facts(rows: [series]))
+        #expect(merge == .init(enabled: false, title: .mergeSelectedSeries))
         #expect(BrowserMenuValidation.validate(action: "mergeStudies:", containsDistantStudy: false, facts: Facts(rows: [study])) == .init(enabled: false, title: .mergeSelectedStudies))
 
         #expect(BrowserMenuValidation.validate(action: "delItem:", containsDistantStudy: false, facts: Facts(rows: [study])).title == .deleteSelectedSeriesThumbnails)

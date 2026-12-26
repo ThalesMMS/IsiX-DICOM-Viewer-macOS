@@ -260,6 +260,23 @@ public enum MovieExportPaths {
     }
 }
 
+/// Only the DICOM export panel offers a ZIP with an optional password.
+/// Callers requesting protection must keep that intent even if their
+/// password is missing, so the export can reject the request.
+public enum DICOMExportPackage: Equatable, Sendable {
+    case folders
+    case zip
+    case protectedZIP(password: String, strongEncryption: Bool)
+
+    /// A missing field cannot authorize a plain ZIP. An empty one can.
+    public static func fromPanel(zip: Bool, password: String?, strongEncryption: Bool) -> Self? {
+        guard zip else { return .folders }
+        guard let password else { return nil }
+        guard !password.isEmpty else { return .zip }
+        return .protectedZIP(password: password, strongEncryption: strongEncryption)
+    }
+}
+
 /// The arguments the exports give /usr/bin/zip, for the archives without a
 /// password: it is never an argument, which any process of the machine can
 /// read (`ps`), and an encrypted archive is made without zip

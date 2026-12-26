@@ -34,6 +34,7 @@ import sys
 import tempfile
 
 import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
+from isix_modules import module_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / 'Horos/Sources'
@@ -42,6 +43,7 @@ DOUBLES = r'''
 import AppKit
 import CoreData
 import Synchronization
+import enum IsiXDatabase.DICOMExportPackage
 
 /// What the doubles were asked, from any thread.
 final class Log: Sendable {
@@ -120,7 +122,7 @@ class Row: NSManagedObject {
 
 // MARK: The browser and its settings
 
-enum ApplicationPreferences { case addDICOMDIRForExport, encryptsExport }
+enum ApplicationPreferences { case addDICOMDIRForExport, encryptsExport, strongZIPEncryption }
 protocol PreferenceStore: Sendable { subscript(_ key: ApplicationPreferences) -> Bool { get } }
 struct Preferences: PreferenceStore {
     var encrypts = false
@@ -235,8 +237,7 @@ struct DICOMFolderExportRequest: Sendable {
     var files: [String]
     var objects: [NSManagedObjectID]
     var addDICOMDIR: Bool?
-    var encrypt: Bool?
-    var password: String
+    var packaging: DICOMExportPackage
     var folderNaming: [String: Int]?
     var folderTreeTag: Int
     var compressionTag: Int
@@ -254,11 +255,15 @@ struct DICOMFolderExport {
         return write(request)
     }
     private func write(_ request: DICOMFolderExportRequest) -> DICOMFolderExportResult {
-        log.add("export quiet \(request.quietErrors) encrypt \(request.encrypt.map(String.init) ?? "nil") password \(request.password)")
         let folder = URL(fileURLWithPath: request.location)
-        if request.encrypt == true {
-            try! Data(request.password.utf8).write(to: folder.appendingPathComponent("protected.zip"))
-        } else {
+        switch request.packaging {
+        case .protectedZIP(let password, _):
+            log.add("export quiet \(request.quietErrors) encrypt true password \(password)")
+            try! Data(password.utf8).write(to: folder.appendingPathComponent("protected.zip"))
+        case .zip:
+            fatalError("a drag must never silently create an unprotected ZIP")
+        case .folders:
+            log.add("export quiet \(request.quietErrors) encrypt false password ")
             for file in request.files {
                 try! FileManager.default.copyItem(at: URL(fileURLWithPath: file), to: folder.appendingPathComponent((file as NSString).lastPathComponent))
             }
@@ -483,15 +488,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix='horos-drag-writer-') as directory:
         work = Path(directory)
         writer = (SOURCES / 'DatabaseFilePromiseWriter.swift').read_text(encoding='utf-8')
-        # The modules' types it names are doubles here.
+        # Keep the production packaging decision alongside the test doubles.
         writer = '\n'.join(line for line in writer.split('\n') if not line.startswith('import IsiX'))
+        writer = 'import enum IsiXDatabase.DICOMExportPackage\n' + writer
         files = {'doubles.swift': DOUBLES, 'writer.swift': writer, 'main.swift': 'import Synchronization\n' + DRIVER}
         for name, text in files.items():
             (work / name).write_text(text, encoding='utf-8')
         (work / 'data').mkdir()
-        built = subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', '-swift-version', '5', '-target', 'arm64-apple-macos15.0',
+        target = ('-target', 'arm64-apple-macos15.0')
+        built = subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', '-swift-version', '5', *target,
                                 '-module-cache-path', str(work / 'cache'), *(str(work / name) for name in files),
                                 str(SOURCES / 'DatabaseDragExport.swift'), str(SOURCES / 'MainActorCallbacks.swift'),
+                                *module_flags('IsiXDatabase', work / 'modules', extra=target),
                                 '-o', str(work / 'check')], capture_output=True, text=True, timeout=400)
         if built.returncode:
             print('FAIL: the writer does not compile with its doubles\n' + built.stderr[-4000:])

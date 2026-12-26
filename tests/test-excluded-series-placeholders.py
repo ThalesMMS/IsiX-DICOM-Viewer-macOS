@@ -229,10 +229,10 @@ assert 'matrixViewArray[cell.tag]' not in opening and 'curList[$0.tag]' not in o
 # Merging the selected thumbnails, the matrix selection's files and its first
 # image, and the preview's slider take a row by tag through the same rule.
 merging = (root / 'Horos/Sources/StudyMergeJob.swift').read_text()
-merging = merging[merging.index('func mergeSelectedThumbnails()'):]
-merging = merging[:merging.index('\n    }\n')]
-assert 'ThumbnailCellTag.rows(tags: tags, of: matrixViewArray)' in merging and 'matrixViewArray[$0.tag]' not in merging
-assert 'guard !series.isEmpty else { return }' in merging, 'placeholders alone have nothing to merge'
+selected = merging[merging.index('func selectedThumbnailRows()'):]
+selected = selected[:selected.index('\n    }\n')]
+assert 'ThumbnailCellTag.rows(tags: tags, of: matrixViewArray)' in selected and 'matrixViewArray[$0.tag]' not in selected
+assert 'mergeSeries(selectedThumbnailRows())' in merging and 'let rows = seriesForMerge(seriesArray)' in merging
 split = (root / 'Horos/Sources/BrowserController+SplitView.swift').read_text()
 assert split.count('let row = ViewerOpener.thumbnailRow(cell, of: ') == 2 and 'object(at: cell.tag)' not in split
 assert 'ThumbnailCellTag.rowIndex(tag: cell.tag, count: rows.count).map { rows[$0] }' in browser

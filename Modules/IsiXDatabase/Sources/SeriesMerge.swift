@@ -32,6 +32,28 @@ public enum SeriesMerge {
         }
     }
 
+    private static func study(of series: NSManagedObject) -> NSManagedObject? {
+        series.value(forKey: "study") as? NSManagedObject
+    }
+
+    /// Resolve every selected image or series before allowing a merge. Keep
+    /// row order because the last DICOM series is the destination.
+    public static func seriesForMerge(_ rows: [NSManagedObject], in context: NSManagedObjectContext,
+                                      identity: (NSManagedObject) -> StudyMerge.PatientIdentity) -> [NSManagedObject]? {
+        guard rows.count > 1 else { return nil }
+        func available(_ object: NSManagedObject) -> Bool { object.managedObjectContext === context && !object.isDeleted }
+        var selection: [NSManagedObject] = [], studies: [NSManagedObject] = []
+        for row in rows {
+            guard available(row), let series = series(of: row, studies: false), available(series),
+                  let study = study(of: series), available(study) else { return nil }
+            selection.append(series)
+            studies.append(study)
+        }
+        guard selection.contains(where: { $0 !== selection[0] }),
+              StudyMerge.sharePatient(StudyMerge.distinctStudies(studies), identity: identity) else { return nil }
+        return selection
+    }
+
     /// The series the others merge into: of the series the rows stand for,
     /// the last whose image is a DICOM file (StudyMerge.destinationSeries);
     /// otherwise the series of the first row.
@@ -102,8 +124,8 @@ public enum SeriesMerge {
 
     /// The studies of `sources` that are not the destination's, each once.
     private static func otherStudies(of sources: [NSManagedObject], than destination: NSManagedObject) -> [NSManagedObject] {
-        guard let own = destination.value(forKey: "study") as? NSManagedObject else { return [] }
-        return StudyMerge.distinctStudies(sources.map { $0.value(forKey: "study") as? NSManagedObject }).filter { $0 !== own }
+        guard let own = study(of: destination) else { return [] }
+        return StudyMerge.distinctStudies(sources.map(study(of:))).filter { $0 !== own }
     }
 
     // MARK: The ROIs

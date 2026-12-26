@@ -418,8 +418,8 @@
 "Are you sure you want to delete this Opacity Table : '%@'" = "Sei sicuro di voler cancellare questa tabella di opacità: '%@'.";
 "Are you sure you want to delete this Opacity Table : '%@'?" = "Sei sicuro di voler eliminare questa tabella di opacità: '%@'?";
 "Are you sure you want to install" = "Sei sicuro di voler installare";
-"Are you sure you want to merge the selected series? It cannot be cancelled.\r\rWARNING! If you merge multiple patients, the Patient Name and ID will be identical." = "Sei sicuro di voler unire le serie selezionate? Non può essere annullato.\r\rAVVISO! Se unisci più pazienti contemporaneamente, il Nome e l'ID Paziente saranno identici.";
-"Are you sure you want to merge the selected studies to: \r\r%@\r\rIt cannot be cancelled.\r\rWARNING! If you merge multiple different patients, the Patient Name, ID and Study Description will be identical.\r\rYou can choose to modify the database fields only, or also change the DICOM files headers with the new values." = "Sei sicuro di voler unire gli studi selezionati per: \r\r%@\r\rNon può essere annullato.\r\rAVVISO! Se si uniscono più pazienti contemporaneamente, il Nome del Paziente, ID e la Descrizione dello Studio saranno identici.\r\rÈ possibile scegliere di modificare solo i campi del database, o di modificare l'intestazioni dei file DICOM con i nuovi valori.";
+"Merge the selected series?\r\rThis cannot be undone." = "Unire le serie selezionate?\r\rQuesta azione è irreversibile.";
+"Merge the selected studies into this study?\r\r%@\r\rThis cannot be undone.\r\rYou can update just the database or also update the DICOM file headers." = "Unire gli studi selezionati in questo studio?\r\r%@\r\rQuesta azione è irreversibile.\r\rPuoi aggiornare solo il database o anche le intestazioni dei file DICOM.";
 "Are you sure you want to open %d windows? It's a lot of windows for this screen..." = "Sei sicuro di voler aprire %d finestre? Sono un sacco di finestre per questo schermo...";
 "Are you sure you want to re-sort the series images according to this field?" = "Sei sicuro di voler riordinare le immagini di serie secondo questo campo?";
 "Are you sure you want to rebuild this database's SQL index? This operation can take several minutes." = "Sei sicuro di voler ricostruire l'indice SQL di questo database? Questa operazione può durare diversi minuti.";
@@ -6275,7 +6275,9 @@
 "%@ (not in the Keychain)" = "%@ (non presente nel Portachiavi)";
 "%@ (expires %@)" = "%@ (scade il %@)";
 "%@ (expires %@, serial number ending in %@)" = "%@ (scade il %@, numero di serie che termina con %@)";
+"One ZIP file per patient" = "Un file ZIP per paziente";
 "Strong encryption (AES-256)" = "Crittografia forte (AES-256)";
+"Without a password, the ZIP file will not be encrypted. Anyone with the file can read the studies." = "Senza password, il file ZIP non sarà crittografato. Chiunque abbia il file potrà leggere gli esami.";
 "To open the ZIP file, the recipient needs IsiX or an unzip application that supports AES-256." = "Per aprire il file ZIP, il destinatario ha bisogno di IsiX o di un'applicazione di decompressione che supporti AES-256.";
 "Without it, the password protects only against casual reading: there are tools that open this type of ZIP file without the password." = "Senza di essa, la password protegge solo da una lettura occasionale: esistono strumenti che aprono questo tipo di file ZIP senza la password.";
 "The images are encrypted with a password in this ZIP file: first, unzip this file to read the content. Use an unzip application that supports AES-256 to extract the files." = "Le immagini sono crittografate con una password in questo file ZIP: decomprimere prima questo file per leggerne il contenuto. Usare un'applicazione di decompressione che supporti AES-256 per estrarre i file.";

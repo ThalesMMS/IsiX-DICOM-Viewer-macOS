@@ -39,6 +39,7 @@
 
 import AppKit
 import IsiXDatabase
+import IsiXPreferences
 
 // Exporting DICOM files from the browser: the names of the former SDK, the
 // export to a folder, which DICOMFolderExport makes, the series of ROIs and
@@ -121,9 +122,15 @@ private extension DICOMFolderExportRequest {
         // independently can associate a path with the following image.
         let identifiers = (objects ?? []).compactMap { ($0 as? NSManagedObjectID) ?? ($0 as? NSManagedObject)?.objectID }
         let paths = identifiers.count == objects?.count ? files as? [String] : nil
+        let preferences = PreferencesSource.process.preferences
+        let encrypt = flag("encrypt") ?? preferences[ApplicationPreferences.encryptsExport]
+        let password = options["password"] as? String ?? browser.horos_passwordForExportEncryption ?? ""
+        browser.horos_passwordForExportEncryption = ""
+        let packaging: DICOMExportPackage = encrypt
+            ? .protectedZIP(password: password, strongEncryption: preferences[ApplicationPreferences.strongZIPEncryption])
+            : .folders
         self.init(location: location, files: paths ?? [], objects: identifiers,
-                  addDICOMDIR: flag("addDICOMDIR"), encrypt: flag("encrypt"),
-                  password: options["password"] as? String ?? browser.horos_passwordForExportEncryption ?? "",
+                  addDICOMDIR: flag("addDICOMDIR"), packaging: packaging,
                   folderNaming: (options["folderNaming"] as? [String: Any])?.compactMapValues { ($0 as? NSNumber)?.intValue },
                   folderTreeTag: given.folderTree ?? tags.folderTree, compressionTag: given.compression ?? tags.compression,
                   quietErrors: flag("quietErrors") ?? false, showCompletion: flag("showCompletion") ?? false,

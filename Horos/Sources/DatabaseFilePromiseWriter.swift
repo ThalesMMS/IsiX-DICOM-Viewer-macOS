@@ -310,8 +310,11 @@ private final class DatabaseFilePromiseActivity: Thread {
                         } else {
                             // The export core stays silent and reports its error in its result. It reads
                             // the rows where they were read here, not in the database the browser shows.
+                            let packaging = password.map {
+                                DICOMExportPackage.protectedZIP(password: $0, strongEncryption: preferences[ApplicationPreferences.strongZIPEncryption])
+                            } ?? .folders
                             let request = DICOMFolderExportRequest(location: staging.path, files: paths, objects: images.map(\.objectID),
-                                                                   addDICOMDIR: snapshot.addDICOMDIR, encrypt: password != nil, password: password ?? "",
+                                                                   addDICOMDIR: snapshot.addDICOMDIR, packaging: packaging,
                                                                    folderNaming: nil, folderTreeTag: snapshot.folderTreeTag, compressionTag: snapshot.compressionTag,
                                                                    quietErrors: true)
                             error = DICOMFolderExport(preferences: preferences).run(request, in: database).error

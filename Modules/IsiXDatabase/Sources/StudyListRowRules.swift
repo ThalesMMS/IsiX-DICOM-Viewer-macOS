@@ -762,11 +762,36 @@ public enum StudyMerge {
     /// study selected twice, or with one of its series, is listed once. A row
     /// that stands for no study is left out.
     public static func distinctStudies<Study: AnyObject>(_ rows: [Study?]) -> [Study] {
+        var seen = Set<ObjectIdentifier>()
         var studies: [Study] = []
-        for case let study? in rows where !studies.contains(where: { $0 === study }) {
+        for case let study? in rows where seen.insert(ObjectIdentifier(study)).inserted {
             studies.append(study)
         }
         return studies
+    }
+
+    /// A study and its selected series count once. Different identities must
+    /// first be unified in the database, even when the files keep their old values.
+    public static func studiesForMerge<Study: AnyObject>(_ rows: [Study], identity: (Study) -> PatientIdentity) -> [Study]? {
+        let studies = distinctStudies(rows)
+        guard studies.count > 1, sharePatient(studies, identity: identity) else { return nil }
+        return studies
+    }
+
+    /// Multiple rows can name the same study or different studies of one patient.
+    /// Only a selection with different identities has anything to unify.
+    public static func studiesForUnification<Study: AnyObject>(_ rows: [Study], identity: (Study) -> PatientIdentity) -> [Study]? {
+        let studies = distinctStudies(rows)
+        guard studies.count > 1, !sharePatient(studies, identity: identity) else { return nil }
+        return studies
+    }
+
+    /// A merge of series can involve just one study.
+    static func sharePatient<Study: AnyObject>(_ studies: [Study], identity: (Study) -> PatientIdentity) -> Bool {
+        guard let first = studies.first else { return false }
+        if studies.count == 1 { return true }
+        let patient = identity(first)
+        return studies.dropFirst().allSatisfy { identity($0) == patient }
     }
 
     /// Whether merging the selection merges series rather than studies: every

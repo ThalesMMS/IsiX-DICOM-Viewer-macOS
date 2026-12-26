@@ -183,6 +183,17 @@ import Testing
         let abroad = patient("19600101", importedIn: paris)
         #expect(abroad.birthDay == "19600101" && !StudyMerge.changesPatient(from: abroad, to: dated))
         #expect(!StudyMerge.changesPatient(from: patient(nil, name: nil, id: nil, uid: ""), to: patient(nil, name: "", id: "", uid: "")))
+
+        let a = NSObject(), b = NSObject(), c = NSObject()
+        #expect(StudyMerge.studiesForMerge([a, a]) { _ in dated } == nil)
+        #expect(StudyMerge.studiesForUnification([a, a]) { _ in dated } == nil)
+        #expect(StudyMerge.studiesForMerge([a, b, a]) { $0 === b ? abroad : dated } == [a, b])
+        #expect(StudyMerge.studiesForUnification([a, b, a]) { $0 === b ? abroad : dated } == nil)
+        for other in [undated, patient("19600101", id: "124"), patient("19600101", name: "SILVA"),
+                      patient("19600101", uid: "Y"), patient("19610101", uid: dated.patientUID)] {
+            #expect(StudyMerge.studiesForMerge([a, b, c]) { $0 === c ? other : dated } == nil)
+            #expect(StudyMerge.studiesForUnification([a, b, a, c]) { $0 === c ? other : dated } == [a, b, c])
+        }
     }
 
     @Test func aStudyIsDescribedByAFileOfItsOwn() {

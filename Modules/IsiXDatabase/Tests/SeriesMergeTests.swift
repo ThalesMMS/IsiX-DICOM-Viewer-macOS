@@ -36,6 +36,34 @@ private func images(of series: NSManagedObject) -> Set<NSManagedObject> {
 
 @Suite @MainActor struct SeriesMergeTests {
 
+    @Test func selectedSeriesAndImagesMustBelongToOnePatient() throws {
+        let context = try makeDatabaseContext()
+        let first = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context)
+        let second = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context)
+        let a = addSeries("A", 2, fileExtension: "dcm", to: first, in: context)
+        let b = addSeries("B", 1, fileExtension: "dcm", to: first, in: context)
+        let c = addSeries("C", 1, fileExtension: "dcm", to: second, in: context)
+        try context.save()
+
+        var otherID = "43"
+        func selection(_ rows: [NSManagedObject]) -> [NSManagedObject]? {
+            SeriesMerge.seriesForMerge(rows, in: context) { study in
+                .init(name: "DOE", patientID: study === first ? "42" : otherID, patientUID: "shared", birthDate: nil, identifierDay: nil)
+            }
+        }
+        #expect(selection([]) == nil)
+        #expect(selection(a.images) == nil)
+        #expect(selection([a.series, b.series]) == [a.series, b.series])
+        #expect(selection([a.images[0], b.series, a.images[1]]) == [a.series, b.series, a.series])
+        #expect(selection([a.series, c.series]) == nil)
+        #expect(selection([a.series, c.images[0], b.series]) == nil)
+        #expect(selection([a.series, second, b.series]) == nil)
+        otherID = "42"
+        #expect(selection([a.series, c.images[0]]) == [a.series, c.series])
+        context.delete(c.series)
+        #expect(selection([a.series, b.series, c.series]) == nil)
+    }
+
     @Test func anImageStandsForItsSeriesAsTheDestination() throws {
         let context = try makeDatabaseContext()
         let study = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context)

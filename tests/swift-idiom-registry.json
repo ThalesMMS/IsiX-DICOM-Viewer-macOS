@@ -807,7 +807,7 @@
   "Modules/IsiXDatabase/Sources/ExportRules.swift": {"ns_collection": 4},
   "Modules/IsiXDatabase/Sources/FileRules.swift": {"force_cast": 1, "kvc": 1, "ns_collection": 1},
   "Modules/IsiXDatabase/Sources/PluginDatabaseAccess.swift": {"kvc": 2},
-  "Modules/IsiXDatabase/Sources/SeriesMerge.swift": {"kvc": 20},
+  "Modules/IsiXDatabase/Sources/SeriesMerge.swift": {"kvc": 19},
   "Modules/IsiXDatabase/Sources/SeriesReparse.swift": {"kvc": 8},
   "Modules/IsiXDatabase/Sources/StudyListRowRules.swift": {"ns_collection": 2},
   "Modules/IsiXDatabase/Sources/StudyListRules.swift": {"kvc": 7, "ns_collection": 8},

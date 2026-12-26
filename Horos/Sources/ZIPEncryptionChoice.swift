@@ -28,21 +28,31 @@ import IsiXPreferences
         NSLocalizedString("Without it, the password protects only against casual reading: there are tools that open this type of ZIP file without the password.", comment: "Password of a ZIP file: strong encryption is off")
     }
 
-    var isEnabled = true {
-        didSet {
-            strong.isEnabled = isEnabled
-            note.textColor = isEnabled ? .secondaryLabelColor : .disabledControlTextColor
+    private static var plainNote: String {
+        NSLocalizedString("Without a password, the ZIP file will not be encrypted. Anyone with the file can read the studies.", comment: "DICOM export with an empty ZIP password")
+    }
+
+    /// The export panel can also produce folders or a ZIP without a password.
+    /// The other sheets always ask for protection.
+    func updateForExport(zip: Bool, hasPassword: Bool) {
+        strong.isEnabled = zip && hasPassword
+        if strong.isEnabled {
+            refresh()
+        } else {
+            strong.state = .off
+            note.stringValue = zip ? Self.plainNote : ""
+            strong.setAccessibilityHelp(note.stringValue)
         }
     }
 
-    /// As high as the longer of its two explanations needs in `width`.
+    /// As high as the longest explanation needs in `width`.
     init(width: CGFloat, preferences: any PreferenceStore = PreferencesSource.process.preferences) {
         self.preferences = preferences
         super.init(frame: .zero)
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.textColor = .secondaryLabelColor
         let inner = width - 40
-        let height = [Self.strongNote, Self.casualNote].map { text in
+        let height = [Self.strongNote, Self.casualNote, Self.plainNote].map { text in
             note.stringValue = text
             return ceil(note.sizeThatFits(NSSize(width: inner - 20, height: .greatestFiniteMagnitude)).height)
         }.max() ?? 0

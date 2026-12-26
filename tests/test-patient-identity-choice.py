@@ -157,9 +157,9 @@ if ('let others = selectedStudies.filter' not in unify or '$0 !== dest' not in u
     failures.append('unifyStudies: does not skip studies that already have the kept identity in files and database')
 if 'Do you confirm' in unify or unify.count('runInformational(') != 0:
     failures.append('unifyStudies: still asks a confirmation per study')
-if unify.index('destStudy = chosenStudy') > unify.index('let others = selectedStudies.filter'):
-    failures.append('unifyStudies: changes the kept study after the passes start')
-if 'selectedRowIndexes' in unify[unify.index('destStudy = chosenStudy'):]:
+if 'let dest = chosenStudy' not in unify.partition('let others = selectedStudies.filter')[0]:
+    failures.append('unifyStudies: does not use the chosen study before filtering the others')
+if 'selectedRowIndexes' in unify[unify.index('PatientIdentityChoice.runUnifyAlert('):]:
     failures.append('unifyStudies: changed the selection after showing the studies to the user')
 
 for failure in failures:

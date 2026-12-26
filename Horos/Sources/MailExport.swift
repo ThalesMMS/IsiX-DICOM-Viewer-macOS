@@ -181,7 +181,7 @@ import IsiXPreferences
         let emailDirectory = folder.path
 
         let request = DICOMFolderExportRequest(location: emailDirectory, files: selection.paths, objects: selection.objects.map(\.objectID),
-                                               encrypt: true, password: password,
+                                               packaging: .protectedZIP(password: password, strongEncryption: preferences[ApplicationPreferences.strongZIPEncryption]),
                                                folderTreeTag: browser.horos_folderTree?.selectedTag() ?? 0,
                                                compressionTag: browser.horos_compressionMatrix?.selectedTag() ?? 0)
         let exported = DICOMFolderExport(preferences: preferences).run(request, for: browser)

@@ -44,8 +44,10 @@ walks = re.findall(r'(\w+)\s*=\s*\([^)]*\)\s*\?\s*\[(\w+) firstIndex\]', source)
 # vacuous if they are all rewritten away.
 merge = (root / 'Horos/Sources/StudyMergeJob.swift').read_text()
 deletion = (root / 'Horos/Sources/StudyDeletionJob.swift').read_text()
-swift_walks = merge.count('selectedRowStudies(') - 1 + merge.count('selectedRowIndexes ?? IndexSet()).map') \
-    + deletion.count('for row in selectedRows') + deletion.count('rows.lazy.map { isDistantRow(')
+# Count the selected indexes passed to unification once. Mapping its result
+# again does not walk the selection. Deletion limits its rows before mapping.
+swift_walks = merge.count('studiesForUnification(outline.selectedRowIndexes)') + merge.count('selectedRowIndexes ?? IndexSet()).map') \
+    + deletion.count('selectedRowIndexes ?? IndexSet()).prefix(') + deletion.count('rows.lazy.map { isDistantRow(')
 for name, text in (('StudyMergeJob.swift', merge), ('StudyDeletionJob.swift', deletion)):
     if 'firstIndex' in text or 'indexGreaterThan' in text or 'integerGreaterThan' in text:
         failures.append('%s walks the selected rows by hand again' % name)

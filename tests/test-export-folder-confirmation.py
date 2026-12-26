@@ -4,7 +4,7 @@
 The block is the exporter's own, over the real folder claims: a folder that was
 there before the export is asked about once; a second patient that comes to the
 same name gets a numbered sibling and no question about a folder the export
-itself just made. A compressed export packs the folders into one archive, named
+itself just made. A combined ZIP export packs the folders into one archive, named
 after the folder they were asked for, or «DICOM Export» when the names differ.
 
 The export is Swift (DICOMFolderExport.swift): the block and the folder
@@ -85,11 +85,12 @@ HELPER
   try! FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
   let publication = try! ExportPublication(directory: dir)
   var replacements = Set<String>()
-  let encryptExport = false
+  let zipExport = false
   struct Request { var includePortableViewer = false }
   let request = Request()
   var reviewedPatientFolders = Set<String>()
   var patientFolders: [String] = []
+  var archives = DICOMExportArchives(perPatient: false)
   var viewerFolders = Set<String>()
   var indexedFolders: [String] = []
   let outcome = Outcome()
@@ -201,7 +202,7 @@ func fail(_ message: String) -> Never { FileHandle.standardError.write((message 
   try! "earlier export".write(toFile: (mixed as NSString).appendingPathComponent("DICOM Export.zip"), atomically: true, encoding: .utf8)
   if claims.archivePath(forFolders: folders) != (mixed as NSString).appendingPathComponent("DICOM Export 2.zip") { fail("FAIL archive already there") }
   if claims.archivePath(forFolders: [folders[1]]) != folders[1] + ".zip" { fail("FAIL single folder archive") }
-  print("PASS: a folder there before the export is asked about once; a second patient under the same name gets a sibling, unasked; cancellation stops the batch; one archive per export; Return neither replaces the folder nor erases the volume")
+  print("PASS: a folder there before the export is asked about once; a second patient under the same name gets a sibling, unasked; cancellation stops the batch; combined archive naming; Return neither replaces the folder nor erases the volume")
  }
 }
 '''.replace('BODY',s[a:b]).replace('HELPER',helper).replace('VOLUME',volume).replace('PRELUDE',prelude)

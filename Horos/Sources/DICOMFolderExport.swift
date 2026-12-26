@@ -51,9 +51,10 @@ struct DICOMFolderExportRequest: Sendable {
     var objects: [NSManagedObjectID]
     /// A DICOMDIR tree per patient folder; the preference when nil.
     var addDICOMDIR: Bool?
-    /// The folders packed into one ZIP archive protected by `password`; the preference when nil.
-    var encrypt: Bool?
-    var password: String
+    /// The output chosen before the export starts, including any protection.
+    var packaging: DICOMExportPackage
+    /// Only the export panel splits a selection. Other callers expect a single archive.
+    var oneZIPPerPatient = false
     /// The fields the folders are named after, as the export sheet accepted them
     /// (patient, study, series); nil for the usual names.
     var folderNaming: [String: Int]?
@@ -78,7 +79,7 @@ struct DICOMFolderExportResult: Sendable {
 /// The export of DICOM files to a folder: patient, study and series folders
 /// (or a DICOMDIR tree), named by IsiXDatabase's ExportNaming or the fields
 /// the export sheet chose, compressed or decompressed by the database, indexed
-/// in a DICOMDIR per patient folder, and packed into one protected ZIP archive.
+/// in a DICOMDIR per patient folder, and optionally packed into ZIP archives.
 /// It runs on the calling thread; on the main thread it shows its progress.
 final class DICOMFolderExport: Sendable {
     private let preferences: any PreferenceStore
@@ -91,8 +92,8 @@ final class DICOMFolderExport: Sendable {
 
     /// The export of `request` from the databases its images are of, the one
     /// the browser shows and those a search brought rows from: themselves on
-    /// the main thread, private-queue ones elsewhere. The export password of
-    /// the browser is cleared afterwards.
+    /// the main thread, private-queue ones elsewhere. The caller has already
+    /// captured the password. A later panel may be editing a new one.
     func run(_ request: DICOMFolderExportRequest, for browser: BrowserController) -> DICOMFolderExportResult {
         var result = DICOMFolderExportResult()
         var databases = Self.databases(of: request.objects)
@@ -101,7 +102,6 @@ final class DICOMFolderExport: Sendable {
         if !databases.isEmpty {
             result = run(request, in: databases)
         }
-        browser.horos_passwordForExportEncryption = ""
         return result
     }
 
@@ -156,10 +156,9 @@ final class DICOMFolderExport: Sendable {
         let location = request.location
         // Any of them compresses the copies, which are of no database.
         let database = databases.first
-        // A file promise captured these before the drop; a menu export reads them now.
+        // A file promise captured the DICOMDIR choice before the drop.
         let addDICOMDIR = request.includePortableViewer || (request.addDICOMDIR ?? preferences[ApplicationPreferences.addDICOMDIRForExport])
-        let encryptExport = request.encrypt ?? preferences[ApplicationPreferences.encryptsExport]
-        let strongEncryption = preferences[ApplicationPreferences.strongZIPEncryption]
+        let zipExport = request.packaging != .folders
         func fail(_ error: NSError) {
             // Before the message, which may stay on screen until the application quits.
             outcome.publication?.withdraw()
@@ -172,7 +171,7 @@ final class DICOMFolderExport: Sendable {
             return
         }
         let paths = selection.paths, images = selection.images
-        guard !encryptExport || !request.password.isEmpty else {
+        if case .protectedZIP(let password, _) = request.packaging, password.isEmpty {
             fail(Self.incompleteExportError(reason: NSLocalizedString("Use Export to DICOM Files to set an encryption password before exporting encrypted files.", comment: "")))
             return
         }
@@ -181,12 +180,12 @@ final class DICOMFolderExport: Sendable {
         do {
             publication = try ExportPublication(directory: location)
             outcome.publication = publication
-            if encryptExport {
+            if zipExport {
                 cleartext = ExportWorkspace.cleartext.location()
                 try FileManager.default.createDirectory(at: cleartext, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             } else { cleartext = publication.staging }
         } catch { fail(error as NSError); return }
-        defer { if encryptExport { try? FileManager.default.removeItem(at: cleartext) } }
+        defer { if zipExport { try? FileManager.default.removeItem(at: cleartext) } }
         var replacements = Set<String>()
         let customFolderNaming = request.folderNaming.flatMap { addDICOMDIR ? nil : ExportFolderNaming(options: $0 as NSDictionary) }
         let componentLimit = addDICOMDIR ? 8 : 0
@@ -203,6 +202,7 @@ final class DICOMFolderExport: Sendable {
         var reviewedPatientFolders = Set<String>()
         // In the order they were first used: what is indexed and packaged afterwards.
         var patientFolders: [String] = []
+        var archives = DICOMExportArchives(perPatient: request.oneZIPPerPatient)
         // Those merged with a folder that had the portable viewer.
         var viewerFolders = Set<String>()
         // Those merged with a folder that had a DICOMDIR, in an export that asks
@@ -238,12 +238,12 @@ final class DICOMFolderExport: Sendable {
                 outcome.result.patientFolderNames.append((tempPath as NSString).lastPathComponent)
 
                 // Never edit an existing folder while the export is incomplete.
-                // A protected export must never absorb a pre-existing folder.
+                // A ZIP must never absorb a pre-existing folder.
                 if reviewedPatientFolders.insert(tempPath).inserted {
                     do {
                         let name = (tempPath as NSString).lastPathComponent
                         let previous = try publication.destinationForItem(named: name)
-                        if !encryptExport && files.fileExists(atPath: previous.path) {
+                        if !zipExport && files.fileExists(atPath: previous.path) {
                             let choice = Self.confirmExistingFolder(previous.path)
                             guard let merge = choice else { exportAborted = true; break }
                             guard (try files.attributesOfItem(atPath: previous.path)[.type] as? FileAttributeType) == .typeDirectory else {
@@ -265,6 +265,7 @@ final class DICOMFolderExport: Sendable {
                         }
                     } catch { exportError = error as NSError; exportAborted = true; break }
                     patientFolders.append(tempPath)
+                    if zipExport { archives.add(folder: tempPath, patient: patientSource) }
                 }
                 if !files.fileExists(atPath: tempPath) {
                     do {
@@ -504,21 +505,17 @@ final class DICOMFolderExport: Sendable {
                 let paths = exportedPaths.filter { $0.hasPrefix(folder + "/") && !unlisted.contains($0) }
                 try Self.installPortableViewer(at: folder, expected: paths, cancelled: { Thread.current.isCancelled })
             }
-            if encryptExport && !exportAborted && !patientFolders.isEmpty {
-                let name = URL(fileURLWithPath: folderClaims.archivePath(forFolders: patientFolders)).lastPathComponent
-                var output = name
-                var number = 2
-                while files.fileExists(atPath: try publication.destinationForItem(named: output).path) {
-                    output = (name as NSString).deletingPathExtension + " " + String(number) + ".zip"
-                    number += 1
-                }
-                try Self.archive(patientFolders, to: publication.staging.appendingPathComponent(output).path, password: request.password,
-                                 strongEncryption: strongEncryption, hidingNames: true, deletingSources: true,
-                                 showGUI: !request.quietErrors, archiver: archiver)
-                // A ZIP can succeed even when the archiver cannot clean up a
-                // source. Only the protected archive may leave staging.
-                guard try files.contentsOfDirectory(atPath: publication.staging.path) == [output] else {
-                    throw CocoaError(.fileWriteNoPermission)
+            if zipExport && !exportAborted && !patientFolders.isEmpty {
+                try archives.stage(in: publication, combinedPath: folderClaims.archivePath(forFolders:),
+                                   cancelled: { Thread.current.isCancelled }) { folders, destination in
+                    if case .protectedZIP(let password, let strongEncryption) = request.packaging {
+                        try Self.archive(folders, to: destination, password: password,
+                                         strongEncryption: strongEncryption, hidingNames: true, deletingSources: true,
+                                         showGUI: !request.quietErrors, archiver: archiver)
+                    } else {
+                        try Self.archive(folders, to: destination, password: nil, deletingSources: true,
+                                         showGUI: !request.quietErrors, archiver: archiver)
+                    }
                 }
             }
             try publication.publish(replacing: replacements, cancelled: { Thread.current.isCancelled })
@@ -831,19 +828,26 @@ final class DICOMFolderExport: Sendable {
         panel.canCreateDirectories = true
         let accessory = browser.horos_exportAccessoryView
         let legacyAccessoryFrame = accessory?.frame ?? .zero
+        browser.passwordForExportEncryption = ""
         let folderOptionsView = accessory.map { ExportFolderOptions(legacyView: $0) }
         panel.accessoryView = folderOptionsView
-        browser.passwordForExportEncryption = ""
+        if preferences[ApplicationPreferences.encryptsExport] { panel.isAccessoryViewDisclosed = true }
 
         browser.horos_compressionMatrix?.selectCell(withTag: preferences[ApplicationPreferences.exportCompressionMode])
 
         let panelResult = panel.runModal()
+        panel.makeFirstResponder(nil)
+        let packaging = panelResult == .OK ? folderOptionsView?.packaging : nil
+        browser.passwordForExportEncryption = ""
         let folderOptions = panelResult == .OK ? folderOptionsView?.acceptedOptions() : nil
         accessory?.removeFromSuperview()
         accessory?.frame = legacyAccessoryFrame
         panel.accessoryView = accessory
         guard panelResult == .OK else { return }
-        panel.makeFirstResponder(nil)
+        guard let packaging else {
+            presentError(incompleteExportError(reason: nil), guided: false)
+            return
+        }
 
         let wait = WaitRendering(NSLocalizedString("Preparing the files...", comment: ""))
         wait?.showWindow(browser)
@@ -868,7 +872,7 @@ final class DICOMFolderExport: Sendable {
         guard IncompleteStudyMarks.shared.confirmsLeaving(selection.objects, title: NSLocalizedString("Export", comment: "")) else { return }
 
         let request = DICOMFolderExportRequest(location: panel.url?.path ?? "", files: selection.paths, objects: selection.objects.map(\.objectID),
-                                               password: browser.passwordForExportEncryption ?? "",
+                                               packaging: packaging, oneZIPPerPatient: folderOptionsView?.oneZIPPerPatient ?? true,
                                                folderNaming: folderOptions?.compactMapValues { ($0 as? NSNumber)?.intValue },
                                                folderTreeTag: browser.horos_folderTree?.selectedTag() ?? 0,
                                                compressionTag: browser.horos_compressionMatrix?.selectedTag() ?? 0,

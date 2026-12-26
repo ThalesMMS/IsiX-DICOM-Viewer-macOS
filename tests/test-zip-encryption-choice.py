@@ -35,6 +35,11 @@ question = drag[drag.index('@MainActor private final class DragPasswordAlert'):]
 driver = r'''
 import AppKit
 import IsiXPreferences
+import IsiXDatabase
+
+@MainActor final class ExportModel: NSObject {
+    @objc dynamic var passwordForExportEncryption = ""
+}
 
 struct PreferencesSource {
     static let process = PreferencesSource()
@@ -89,14 +94,65 @@ MainActor.assumeIsolated {
 
     // The options of the export to a folder, over the former accessory.
     let former = NSView(frame: NSRect(x: 0, y: 0, width: 433, height: 224))
+    let model = ExportModel()
+    let password = NSSecureTextField(frame: NSRect(x: 133, y: 14, width: 237, height: 19))
+    password.bind(.value, to: model, withKeyPath: "passwordForExportEncryption")
+    former.addSubview(password)
+    let reveal = PasswordRevealButton()
+    reveal.field = password
+    reveal.awakeFromNib()
+    former.addSubview(reveal)
     let options = ExportFolderOptions(legacyView: former)
     let choice = views(ZIPEncryptionChoice.self, in: options)[0]
-    check(choice.frame.maxY <= former.frame.minY && options.bounds.contains(former.frame) && options.bounds.contains(choice.frame),
-          "the choice is below the former controls")
-    for view in options.subviews where view !== choice && view !== former { check(view.frame.minY >= former.frame.maxY, "nothing covers the former controls") }
-    check(!choice.isEnabled, "there is no choice without a ZIP file")
+    let split = views(NSButton.self, in: options).first { $0.title == "One ZIP file per patient" }!
+    check(choice.frame.maxY <= split.frame.minY && split.frame.maxY <= former.frame.minY &&
+          [choice, split, former].allSatisfy { options.bounds.contains($0.frame) }, "ZIP controls fit below the password")
+    for view in options.subviews where view !== choice && view !== former && view !== split {
+        check(view.frame.minY >= former.frame.maxY, "nothing covers the former controls")
+    }
+    let aes = views(NSButton.self, in: choice)[0], explanation = views(NSTextField.self, in: choice)[0]
+    check(!aes.isEnabled && !split.isEnabled && options.packaging == .folders, "there is no choice without a ZIP file")
     preferences.set(true, for: ApplicationPreferences.encryptsExport)
-    check(views(ZIPEncryptionChoice.self, in: ExportFolderOptions(legacyView: former))[0].isEnabled, "the choice of a ZIP file")
+    NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: nil)
+    check(split.isEnabled && options.oneZIPPerPatient && options.packaging == .zip, "one ZIP per patient by default")
+    split.performClick(nil)
+    check(!options.oneZIPPerPatient && options.packaging == .zip, "combine the selection without changing protection")
+    check(ExportFolderOptions(legacyView: NSView(frame: former.frame)).oneZIPPerPatient, "the next export defaults to separate archives")
+    // Choose can be clicked while a one-character password is still in the
+    // field editor and the bound value has not been updated.
+    let window = NSWindow(contentRect: options.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = options
+    check(window.makeFirstResponder(password), "edit the ZIP password")
+    let editor = password.currentEditor() as! NSTextView
+    editor.insertText("a", replacementRange: NSRange(location: 0, length: 0))
+    check(model.passwordForExportEncryption.isEmpty, "the test must exercise a pending edit")
+    check(options.packaging == .protectedZIP(password: "a", strongEncryption: false), "use the pending edit")
+    check(!options.oneZIPPerPatient, "typing a password keeps the grouping")
+    window.makeFirstResponder(nil)
+    check(options.packaging == .protectedZIP(password: "a", strongEncryption: false), "preserve the committed edit")
+    model.passwordForExportEncryption = ""
+    for strong in [true, false] {
+        preferences.set(strong, for: ApplicationPreferences.strongZIPEncryption)
+        for show in [false, true] {
+            if show { reveal.performClick(nil) }
+            let edited = former.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden }!
+            check((edited !== password) == show, "the password field follows the eye button")
+            for typed in ["", " test ", ""] {
+                edited.stringValue = typed
+                NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: edited)
+                if typed.isEmpty {
+                    check(options.packaging == .zip && !aes.isEnabled && aes.state == .off, "empty password produces a plain ZIP")
+                    check(explanation.stringValue.contains("will not be encrypted"), "the user sees the ZIP will be unencrypted")
+                } else {
+                    check(options.packaging == .protectedZIP(password: typed, strongEncryption: strong), "protect the exact password")
+                    check(aes.isEnabled && (aes.state == .on) == strong, "restore the remembered cipher")
+                }
+            }
+            if show { reveal.performClick(nil) }
+        }
+    }
+    password.unbind(.value)
+    check(options.packaging == nil, "a missing binding must never authorize an unprotected ZIP")
     // The question after a drag to the Finder.
     for strong in [false, true] {
         preferences.set(strong, for: ApplicationPreferences.strongZIPEncryption)
@@ -120,7 +176,7 @@ with tempfile.TemporaryDirectory(prefix='isix-zip-choice-') as folder:
     (work / 'question.swift').write_text('import AppKit\nimport IsiXPreferences\n'
                                          'enum DatabaseDragDecisions { enum Protection { case password(String), unprotected, cancelled } }\n' + question)
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', str(work / 'main.swift'), str(work / 'question.swift'),
-                    str(sources / 'ZIPEncryptionChoice.swift'), str(sources / 'ExportFolderOptions.swift'),
+                    str(sources / 'ZIPEncryptionChoice.swift'), str(sources / 'ExportFolderOptions.swift'), str(sources / 'PasswordRevealButton.swift'),
                     *module_flags('IsiXPreferences', work / 'modules'), *module_flags('IsiXDatabase', work / 'modules'),
                     '-o', str(work / 'probe')], check=True)
     sys.exit(subprocess.run([str(work / 'probe')]).returncode)

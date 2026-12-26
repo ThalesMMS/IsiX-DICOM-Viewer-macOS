@@ -117,7 +117,7 @@ if 'NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError, userInfo: ni
     worker = worker.replace('userCancelledError()', '')
 for needed in ('privateQueueIndependentDatabase()', 'objects(withIDs:', 'ExportStaging.stagingDirectory(for:', 'ExportStaging.commit(staging:',
                'ExportStaging.discard(staging:', 'ExportStaging.stagingHasContent(', 'quietErrors: true', '.run(request, in: database).error', 'userCancelledError()',
-               'isDeleted', 'encrypt: password != nil, password: password ?? ""'):
+               'isDeleted', 'DICOMExportPackage.protectedZIP(password: $0', 'packaging: packaging'):
     if needed not in worker:
         failures.append('the promise worker lacks %s' % needed)
 if worker.find('ExportStaging.commit(staging:') < worker.find('writeReportFileExports(reportExports'):

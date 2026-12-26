@@ -94,6 +94,17 @@ private func extractedData(_ entry: String, from archive: String, password: Stri
 
     private let archiver = ProtectedZipArchiver()
 
+    @Test(arguments: [false, true]) func theExportPanelOnlyProtectsAZIPWithATypedPassword(strong: Bool) {
+        func selection(_ password: String?, zip: Bool = true) -> DICOMExportPackage? {
+            DICOMExportPackage.fromPanel(zip: zip, password: password, strongEncryption: strong)
+        }
+        #expect(selection("unused", zip: false) == .folders)
+        #expect(selection(nil, zip: false) == .folders)
+        #expect(selection(nil) == nil)
+        #expect(selection("") == .zip)
+        #expect(selection(" test ") == .protectedZIP(password: " test ", strongEncryption: strong))
+    }
+
     @Test func theFoldersOfOneExportGoIntoOneEncryptedArchiveUnderTheirNames() throws {
         let scratch = try Scratch()
         let folders = [try scratch.folder("SMITH"), try scratch.folder("SMITH_2")]

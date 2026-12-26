@@ -202,8 +202,13 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
     private var outline: MyOutlineView? { browser.horos_databaseOutline }
 
     /// The study of each selected row, in row order.
-    private func selectedRowStudies(_ rows: IndexSet) -> [Any?] {
+    private func selectedRowStudies(_ rows: some Sequence<Int>) -> [Any?] {
         rows.map { browser.studyOfRow(outline?.item(atRow: $0)) }
+    }
+
+    func studiesForUnification(_ rows: some Sequence<Int>) -> [NSObject]? {
+        guard let studies = selectedRowStudies(rows) as? [NSObject] else { return nil }
+        return StudyMerge.studiesForUnification(studies) { .init(of: $0) }
     }
 
     /// Shows a study selected and in view, once the list is drawn again.
@@ -220,6 +225,12 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
 
     // MARK: Series
 
+    func seriesForMerge(_ rows: [Any?]) -> [NSManagedObject]? {
+        guard let context = browser.horos_databaseIvar?.managedObjectContext,
+              let rows = rows as? [NSManagedObject] else { return nil }
+        return SeriesMerge.seriesForMerge(rows, in: context) { .init(of: $0) }
+    }
+
     /// Merges these series, or the series of these images, into one, after asking.
     ///
     /// Images that come from another study take their ROIs with them. A study
@@ -227,33 +238,29 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
     /// destination, as when the studies are (mergeSelectedStudies): it would
     /// stay in the list with nothing to open, and hold a report and annotations
     /// that whoever deleted it would lose.
-    func mergeSeries(_ seriesArray: [Any]) {
-        // The rows are series, or images of the series the thumbnails
-        // show, each standing for its series (IsiXDatabase's SeriesMerge).
-        let rows = seriesArray.compactMap { $0 as? NSManagedObject }
-        let destSeries = SeriesMerge.destination(of: rows) as? DicomSeries
-        let destStudy: DicomStudy? = destSeries?.study
-        let sources = destSeries.map { SeriesMerge.sources(of: rows, into: $0) } ?? []
-        let emptied = destSeries.map { destination in
-            SeriesMerge.studiesEmptied(by: sources, into: destination) {
-                DicomStudy.displaySeries(withSOPClassUID: ($0 as? DicomSeries)?.seriesSOPClassUID, andSeriesDescription: ($0 as? DicomSeries)?.name)
-            }
-        }?.compactMap { $0 as? DicomStudy } ?? []
+    func mergeSeries(_ seriesArray: [Any?], fromList: Bool = false) {
+        guard let database = browser.horos_databaseIvar, let context = database.managedObjectContext,
+              let rows = seriesForMerge(seriesArray), let destSeries = SeriesMerge.destination(of: rows) as? DicomSeries,
+              let destStudy = destSeries.study else { return }
+        let sources = SeriesMerge.sources(of: rows, into: destSeries)
+        let emptied = SeriesMerge.studiesEmptied(by: sources, into: destSeries) {
+            DicomStudy.displaySeries(withSOPClassUID: ($0 as? DicomSeries)?.seriesSOPClassUID, andSeriesDescription: ($0 as? DicomSeries)?.name)
+        }.compactMap { $0 as? DicomStudy }
         var contents: StudyMergeContents?
-        if let database = browser.horos_databaseIvar, let destStudy, !emptied.isEmpty {
+        if !emptied.isEmpty {
             contents = StudyMergeContents(database: database, destination: destStudy, merging: emptied)
         }
 
         let title = NSLocalizedString("Merge Series", comment: "")
         let result = HorosAlertPanel.runInformational(
             title: title,
-            message: String(format: NSLocalizedString("Are you sure you want to merge the selected series? It cannot be cancelled.\r\rWARNING! If you merge multiple patients, the Patient Name and ID will be identical.", comment: "")) + reportsNotice(contents),
+            message: NSLocalizedString("Merge the selected series?\r\rThis cannot be undone.", comment: "") + reportsNotice(contents),
             defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil)
 
-        guard result == HorosAlertDefaultResponse, let destSeries, let context = browser.horos_databaseIvar?.managedObjectContext else { return }
+        guard result == HorosAlertDefaultResponse, seriesForMerge(rows) != nil else { return }
 
         // The viewers save the ROIs of the images in the study they are in.
-        if sources.contains(where: { ($0 as? DicomSeries)?.study !== destStudy }) { ViewerController.closeAllWindows() }
+        if fromList || sources.contains(where: { ($0 as? DicomSeries)?.study !== destStudy }) { ViewerController.closeAllWindows() }
         if let contents, !putReportsInSeries(of: contents, title: title) { return }
 
         NSLog("MERGING SERIES: %@", described(destSeries))
@@ -262,7 +269,7 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
         let former = identities(of: emptied)
         let merged = changeIdentity(of: [], to: destSeries, merging: true, writeFiles: false) {
             let changed = SeriesMerge.merge(rows, into: destSeries, in: context)
-            if let contents, let destStudy { take(contents, of: emptied, into: destStudy, in: context) }
+            if let contents { take(contents, of: emptied, into: destStudy, in: context) }
             for case let study as DicomStudy in changed where !study.isDeleted { study.modality = study.modalities() }
         }
         guard merged else {
@@ -272,18 +279,18 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
         }
         if contents != nil { followInPortal(former, into: destStudy) }
 
-        if let contents, let destStudy { follow(contents, of: emptied, into: destStudy) } else { refresh(selecting: destStudy) }
+        if let contents { follow(contents, of: emptied, into: destStudy) } else { refresh(selecting: destStudy) }
     }
 
-    /// Merges the series of the selected thumbnails. A placeholder of a series
-    /// left out is enabled but names no row: it is passed by, and a selection
-    /// of placeholders alone has nothing to merge.
-    func mergeSelectedThumbnails() {
+    /// Menu validation and execution both skip placeholders without a row.
+    func selectedThumbnailRows() -> [Any] {
         let matrixViewArray = browser.horos_matrixViewArray ?? []
         let tags = (browser.horos_oMatrix?.selectedCells ?? []).filter(\.isEnabled).map(\.tag)
-        let series = ThumbnailCellTag.rows(tags: tags, of: matrixViewArray)
-        guard !series.isEmpty else { return }
-        mergeSeries(series)
+        return ThumbnailCellTag.rows(tags: tags, of: matrixViewArray)
+    }
+
+    func mergeSelectedThumbnails() {
+        mergeSeries(selectedThumbnailRows())
     }
 
     // MARK: Studies
@@ -327,12 +334,13 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
                     let files = paths(of: study)
                     guard !files.isEmpty, kept.isDisjoint(with: files) else { return false }
                     let former = StudyMerge.PatientIdentity(of: study)
-                    if !merging || StudyMerge.changesPatient(from: former, to: keptPatient) {
+                    if !merging {
                         let changes = StudyMerge.patientEdits(from: former, to: keptPatient, values: [patient.patientID, patient.name, patient.birthDate],
                                                               former: formerIdentity(of: study)).map { edit($0.tag, $0.value) }
                         groups.append(files)
                         edits.append(changes + studyEdits)
                     } else {
+                        guard !StudyMerge.changesPatient(from: former, to: keptPatient) else { return false }
                         let others = filesOfOthers(among: files, than: patient), changed = Set(others.flatMap(\.files))
                         for (files, changes) in [(files.filter { !changed.contains($0) }, [])] + others where !files.isEmpty {
                             groups.append(files)
@@ -405,22 +413,17 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
     /// Gives the selected studies the identity of the one the user keeps: in
     /// the database, and in their files when asked.
     func unifySelectedStudies() {
-        ViewerController.closeAllWindows()
-
-        let outline = self.outline
-        var destStudy = browser.studyOfRow(outline?.item(atRow: outline?.selectedRow ?? 0))
-
         // The selected studies in row order, each once (a selected series stands
         // for its study). The alert lists their identities, starts on the one of
         // the last selected row, and gives back the study whose identity is kept.
-        let selectedStudies = StudyMerge.distinctStudies(selectedRowStudies(outline?.selectedRowIndexes ?? IndexSet()).map { $0 as? NSObject })
-        guard let preferred = destStudy as? NSObject, selectedStudies.contains(where: { $0 === preferred }) else { return }
+        guard let outline, let selectedStudies = studiesForUnification(outline.selectedRowIndexes),
+              let preferred = browser.studyOfRow(outline.item(atRow: outline.selectedRow)) as? NSObject,
+              selectedStudies.contains(where: { $0 === preferred }) else { return }
 
+        ViewerController.closeAllWindows()
         var chosenStudy: NSObject? = preferred
         let result = PatientIdentityChoice.runUnifyAlert(for: selectedStudies, preferred: preferred, chosen: &chosenStudy)
-        destStudy = chosenStudy
-
-        guard result == HorosAlertDefaultResponse || result == HorosAlertAlternateResponse, let dest = destStudy as? NSObject else { return }
+        guard result == HorosAlertDefaultResponse || result == HorosAlertAlternateResponse, let dest = chosenStudy else { return }
 
         // Use the same studies the alert listed, even if presenting it
         // changed the selection. Each distinct study is edited only once.
@@ -466,39 +469,44 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
         }
     }
 
-    /// Merges the selected studies into the first selected one, after asking,
+    /// Resolve series to their parent studies for both menu validation and
+    /// execution. Dropping an unresolved row could permit a partial merge.
+    func studiesForMerge(_ rows: [Any?]) -> [DicomStudy]? {
+        guard let context = browser.horos_databaseIvar?.managedObjectContext,
+              let studies = rows.map({ browser.studyOfRow($0) }) as? [DicomStudy],
+              studies.allSatisfy({ $0.managedObjectContext === context && !$0.isDeleted }) else { return nil }
+        return StudyMerge.studiesForMerge(studies) { .init(of: $0) }
+    }
+
+    /// Merges the selected studies into the last selected one, after asking,
     /// in the database and in their files when asked; a selection of series
     /// only merges the series. The study takes the report, the lock and the
     /// annotations of the others too (StudyMergeContents); when more than one
     /// has a report the question says which stays and that the others become
     /// PDF series, and nothing is merged unless they do.
     func mergeSelectedStudies() {
-        ViewerController.closeAllWindows()
-
         let outline = self.outline
-
         let rows = (outline?.selectedRowIndexes ?? IndexSet()).map { outline?.item(atRow: $0) as Any? }
+        guard rows.count > 1 else { return }
 
-        // Is it only series??
         if StudyMerge.mergesSeriesOnly(rows.lazy.map { isRowType($0, "Series") }) {
-            mergeSeries(rows.compactMap { $0 })
+            mergeSeries(rows, fromList: true)
             return
         }
 
         guard let database = browser.horos_databaseIvar, let context = database.managedObjectContext,
+              let studies = studiesForMerge(rows),
               let destStudy = browser.studyOfRow(outline?.item(atRow: outline?.selectedRow ?? 0)) as? DicomStudy,
-              let studies = rows.map({ browser.studyOfRow($0) }) as? [DicomStudy],
-              studies.contains(where: { $0 === destStudy }),
-              studies.allSatisfy({ $0.managedObjectContext === context && !$0.isDeleted }) else { return }
-        let merging = StudyMerge.distinctStudies(studies).filter { $0 !== destStudy }
-        guard !merging.isEmpty else { return }
+              studies.contains(where: { $0 === destStudy }) else { return }
+        let merging = studies.filter { $0 !== destStudy }
 
+        ViewerController.closeAllWindows()
         let nameAndStudy = String(format: "%@ / %@", described(rowValue(destStudy, "name")), described(rowValue(destStudy, "studyName")))
         let contents = StudyMergeContents(database: database, destination: destStudy, merging: merging)
 
         let result = HorosAlertPanel.runInformational(
             title: NSLocalizedString("Merge Studies", comment: ""),
-            message: String(format: NSLocalizedString("Are you sure you want to merge the selected studies to: \r\r%@\r\rIt cannot be cancelled.\r\rWARNING! If you merge multiple different patients, the Patient Name, ID and Study Description will be identical.\r\rYou can choose to modify the database fields only, or also change the DICOM files headers with the new values.", comment: ""), nameAndStudy) + reportsNotice(contents),
+            message: String(format: NSLocalizedString("Merge the selected studies into this study?\r\r%@\r\rThis cannot be undone.\r\rYou can update just the database or also update the DICOM file headers.", comment: ""), nameAndStudy) + reportsNotice(contents),
             defaultButton: NSLocalizedString("Database & DICOM", comment: ""), alternateButton: NSLocalizedString("Database only", comment: ""),
             otherButton: NSLocalizedString("Cancel", comment: ""))
 
@@ -517,7 +525,8 @@ private func identityEdits(_ tags: [String], _ values: [Any?]) -> [[Any]] {
             }
         }
 
-        guard putReportsInSeries(of: contents, title: title) else { return }
+        // A modal confirmation can run while the database receives edits.
+        guard studiesForMerge(studies) != nil, putReportsInSeries(of: contents, title: title) else { return }
 
         let former = identities(of: merging)
         let merged = changeIdentity(of: merging, to: destStudy, merging: true, writeFiles: writeFiles) {

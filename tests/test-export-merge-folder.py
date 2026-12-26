@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Merge exports into a patient folder with the exporter's own code, whole.
+"""Export to folders and ZIP archives with the exporter's own code, whole.
 
 The export to a folder (DICOMFolderExport.swift) runs here as it is, from the
 choice of the names to the publication, over real folders. The database, the
-question about the folder and DCMTK are stand-ins.
+question about the folder and DCMTK are stand-ins. The ZIP cases use the
+production archiver and inspect the published entries and their contents.
 
 An Analyze or NIfTI volume of two files, .hdr and .img, opens only when both
 have one name: they are renamed together, in the first export and in the ones
@@ -18,8 +19,10 @@ that is said, as is, once, how many of the exported files it does not list, but
 not those the folder had. A folder without a DICOMDIR gets none.
 """
 from pathlib import Path
+from io import BytesIO
 import subprocess
 import tempfile
+import zipfile
 
 from isix_modules import module_flags
 
@@ -35,7 +38,8 @@ def member(signature):
 request = source[source.index('struct DICOMFolderExportRequest'):source.index('/// The export of DICOM files to a folder: patient')]
 export = member('private func export(')
 helpers = ''.join(member(signature) for signature in (
-    'private static func pairedImage(', 'private static func nameIsTaken(', 'private static func updateDicomDir(', 'static func incompleteExportError('))
+    'private static func pairedImage(', 'private static func nameIsTaken(', 'private static func updateDicomDir(',
+    'static func incompleteExportError(', 'static func archive('))
 
 program = r'''
 import Foundation
@@ -51,9 +55,12 @@ class NSManagedObject {
     init(_ name: String) { objectID = NSManagedObjectID(name: name) }
 }
 final class DicomStudy: NSManagedObject {
-    let name: String? = "DOE", patientID: String? = "1", patientUID: String? = "DOE-1", studyInstanceUID: String?
+    let name: String? = "DOE", patientID: String?, patientUID: String?, studyInstanceUID: String?
     let studyName: String? = "Knee", id: String?
-    init(_ number: Int) { studyInstanceUID = "1.\(number)"; id = "S\(number)"; super.init("study\(number)") }
+    init(_ number: Int, patient: Int) {
+        patientID = String(patient); patientUID = "DOE-\(patient)"
+        studyInstanceUID = "1.\(number)"; id = "S\(number)"; super.init("study\(number)")
+    }
     static func dbModifyLock() -> NSLock? { NSLock() }
 }
 final class DicomSeries: NSManagedObject {
@@ -67,9 +74,10 @@ final class DicomImage: NSManagedObject {
 }
 final class DicomDatabase {}
 let Compress = 1, Decompress = 2
-enum ApplicationPreferences { case addDICOMDIRForExport, encryptsExport, strongZIPEncryption }
+enum ApplicationPreferences { case addDICOMDIRForExport }
 struct Preferences: Sendable { subscript(_ key: ApplicationPreferences) -> Bool { false } }
-struct ProtectedZipArchiver: Sendable {}
+enum AppController { static func hasMacOSXSnowLeopard() -> Bool { true } }
+@MainActor final class ArchiveProgress { func close() {} }
 extension Thread {
     var status: String { get { "" } set {} }
     var progress: CGFloat { get { 0 } set {} }
@@ -128,8 +136,7 @@ final class DICOMFolderExport {
     static func presentUnlistedFiles(count: Int) { unlisted.append(count) }
     static func presentCompletion(count: Int, location: String) { message() }
     static func installPortableViewer(at folder: String, expected: Set<String>, cancelled: () -> Bool) throws {}
-    static func archive(_ items: [String], to destination: String, password: String?, strongEncryption: Bool, hidingNames: Bool,
-                        deletingSources: Bool, showGUI: Bool, archiver: ProtectedZipArchiver) throws {}
+    static func zipEncryptionUnsupportedAlert() { fail("unexpected compatibility warning") }
     func run(_ request: DICOMFolderExportRequest) -> NSError? {
         let outcome = Outcome()
         export(request, databases: [DicomDatabase()], into: outcome)
@@ -154,8 +161,8 @@ func tree(_ folder: String) -> [String] {
 }
 var serial = 0
 /// The request for images of `study`, each with its file; a .hdr has its .img beside it.
-func request(_ location: String, study: Int, numbers: [Int], kind: String) -> DICOMFolderExportRequest {
-    let series = DicomSeries(DicomStudy(study))
+func request(_ location: String, study: Int, numbers: [Int], kind: String, patient: Int = 1) -> DICOMFolderExportRequest {
+    let series = DicomSeries(DicomStudy(study, patient: patient))
     var paths = [String](), ids = [NSManagedObjectID]()
     for number in numbers {
         serial += 1
@@ -167,7 +174,49 @@ func request(_ location: String, study: Int, numbers: [Int], kind: String) -> DI
         paths.append(file); ids.append(image.objectID)
     }
     try! files.createDirectory(atPath: location, withIntermediateDirectories: true)
-    return DICOMFolderExportRequest(location: location, files: paths, objects: ids, password: "", folderTreeTag: 0, compressionTag: 0)
+    return DICOMFolderExportRequest(location: location, files: paths, objects: ids, packaging: .folders, folderTreeTag: 0, compressionTag: 0)
+}
+
+func patientArchives() {
+    for separate in [true, false] {
+        for password in ["", "a"] {
+            let location = path("patients-\(separate)-\(password)")
+            var asked = request(location, study: 1, numbers: [1], kind: "dcm")
+            for (study, patient) in [(2, 2), (3, 1)] {
+                let more = request(location, study: study, numbers: [1], kind: "dcm", patient: patient)
+                asked.files += more.files
+                asked.objects += more.objects
+            }
+            asked.addDICOMDIR = true
+            asked.oneZIPPerPatient = separate
+            asked.packaging = DICOMExportPackage.fromPanel(zip: true, password: password, strongEncryption: false)!
+            if let error = DICOMFolderExport().run(asked) { fail("patient ZIPs: \(error)") }
+            write(asked.files.map { text($0)! }.joined(separator: "\n"), location + ".expected")
+        }
+    }
+}
+
+func archives() {
+    let count = DICOMFolderExport.questions
+    for strong in [false, true] {
+        for password in ["", "a"] {
+            let location = path("archive-\(strong)-\(password)")
+            var asked = request(location, study: 1, numbers: [1, 2], kind: "dcm")
+            asked.folderTreeTag = 1
+            asked.packaging = DICOMExportPackage.fromPanel(zip: true, password: password, strongEncryption: strong)!
+            write("unrelated", location + "/DOE/old.dcm")
+            write("previous", location + "/DOE.zip")
+            if let error = DICOMFolderExport().run(asked) { fail("ZIP export: \(error)") }
+            if tree(location) != ["DOE 2.zip", "DOE.zip", "DOE/old.dcm"] || text(location + "/DOE.zip") != "previous"
+                || DICOMFolderExport.questions != count { fail("an archive merged or replaced earlier files") }
+            let bytes = asked.files.map { text($0)! }.sorted().joined(separator: "\n")
+            write(bytes, location + ".expected")
+        }
+    }
+    let location = path("missing-password")
+    var strict = request(location, study: 1, numbers: [1], kind: "dcm")
+    strict.packaging = .protectedZIP(password: "", strongEncryption: true)
+    if DICOMFolderExport().run(strict) == nil || !tree(location).isEmpty { fail("missing required password wrote an export") }
 }
 
 func pairs() {
@@ -248,6 +297,8 @@ func messages() {
 pairs()
 index()
 messages()
+archives()
+patientArchives()
 print("PASS: each header has its image under its own name, through merges too; the DICOMDIR of a folder lists what is merged into it, or that is said; no staging folder waits for a message to be closed")
 '''.replace('HELPERS', helpers).replace('EXPORT', export).replace('REQUEST', request)
 
@@ -258,3 +309,39 @@ with tempfile.TemporaryDirectory(prefix='horos-export-merge-') as temporary:
                     str(ROOT / 'Horos/Sources/ExportFolderNaming.swift'), *module_flags('IsiXDatabase', folder / 'modules'),
                     '-o', str(folder / 'test')], check=True)
     subprocess.run([str(folder / 'test'), str(folder / 'files')], check=True)
+    for strong in ('true', 'false'):
+        for password in ('', 'a'):
+            location = folder / 'files' / f'archive-{strong}-{password}'
+            with zipfile.ZipFile(location / 'DOE 2.zip') as archive:
+                if password:
+                    assert archive.namelist() == ['Images.zip']
+                    entry = archive.getinfo('Images.zip')
+                    assert entry.flag_bits & 1 and (entry.compress_type == 99) == (strong == 'true')
+                    if strong == 'false':
+                        assert archive.read(entry, pwd=b'a').startswith(b'PK')
+                else:
+                    images = [item for item in archive.infolist() if not item.is_dir()]
+                    assert len(images) == 2 and all(Path(item.filename).parent == Path('DOE') for item in images)
+                    assert not any(item.flag_bits & 1 for item in images)
+                    assert sorted(archive.read(item).decode() for item in images) == location.with_suffix('.expected').read_text().splitlines()
+    print('PASS: a plain ZIP opens directly, protected ZIPs hide names, existing files and folders stay intact')
+    for separate in (True, False):
+        for password in ('', 'a'):
+            location = folder / 'files' / f'patients-{str(separate).lower()}-{password}'
+            first, second, third = location.with_suffix('.expected').read_bytes().splitlines()
+            groups = {'DOE.zip': {'DOE': [first, third]}, 'DOE_2.zip': {'DOE_2': [second]}} if separate else {
+                'DOE.zip': {'DOE': [first, third], 'DOE_2': [second]}}
+            assert {item.name for item in location.iterdir()} == set(groups)
+            for name, patients in groups.items():
+                with zipfile.ZipFile(location / name) as outer:
+                    if password:
+                        assert outer.namelist() == ['Images.zip'] and outer.infolist()[0].flag_bits & 1
+                        payload = BytesIO(outer.read('Images.zip', pwd=password.encode()))
+                    else:
+                        payload = location / name
+                with zipfile.ZipFile(payload) as archive:
+                    assert {Path(item).parts[0] for item in archive.namelist()} == set(patients)
+                    for patient, expected in patients.items():
+                        index = archive.read(patient + '/DICOMDIR').decode().splitlines()
+                        assert sorted(archive.read(patient + '/' + path) for path in index) == sorted(expected)
+    print('PASS: interleaved studies, homonyms, DICOMDIR and optional password in separate and combined ZIPs')

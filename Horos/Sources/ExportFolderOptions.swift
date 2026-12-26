@@ -22,8 +22,11 @@ public final class ExportFolderOptions: NSView {
     private let series = NSPopUpButton()
     private let custom = NSButton(checkboxWithTitle: NSLocalizedString("Customize folder names", comment: ""), target: nil, action: nil)
     private let viewer = NSButton(checkboxWithTitle: NSLocalizedString("Include portable viewer (Windows/Linux, Java, DICOMDIR)", comment: "DICOM export"), target: nil, action: nil)
+    private let separateArchives = NSButton(checkboxWithTitle: NSLocalizedString("One ZIP file per patient", comment: "DICOM export"), target: nil, action: nil)
+    var oneZIPPerPatient: Bool { separateArchives.state == .on }
     /// Below the password of the ZIP file, the last of the former controls.
     private let encryption: ZIPEncryptionChoice
+    private let legacyView: NSView
     var includesViewer: Bool { viewer.isEnabled && viewer.state == .on }
     private var observer: NSObjectProtocol?
     /// Where the folder names and the DICOMDIR switch are read, and the
@@ -32,12 +35,17 @@ public final class ExportFolderOptions: NSView {
 
     @objc(initWithLegacyView:)
     public init(legacyView: NSView) {
+        self.legacyView = legacyView
         let width = max(540, legacyView.frame.width)
         encryption = ZIPEncryptionChoice(width: width)
-        let height = encryption.frame.height + legacyView.frame.height
+        let legacyY = encryption.frame.height + 24
+        let height = legacyY + legacyView.frame.height
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: height + 185))
         addSubview(encryption)
-        legacyView.setFrameOrigin(NSPoint(x: 0, y: encryption.frame.height))
+        separateArchives.frame = NSRect(x: 20, y: encryption.frame.height, width: width - 40, height: 22)
+        separateArchives.state = .on
+        addSubview(separateArchives)
+        legacyView.setFrameOrigin(NSPoint(x: 0, y: legacyY))
         addSubview(legacyView)
         custom.frame = NSRect(x: 16, y: height + 130, width: 500, height: 22)
         custom.target = self
@@ -85,6 +93,8 @@ public final class ExportFolderOptions: NSView {
         }
         // Without the thread that wrote the preference waiting for this one.
         observer = PreferenceChangeNotice.observe { [weak self] in self?.updateControls() }
+        NotificationCenter.default.addObserver(self, selector: #selector(passwordChanged(_:)),
+                                               name: NSControl.textDidChangeNotification, object: nil)
         updateControls()
     }
 
@@ -94,8 +104,31 @@ public final class ExportFolderOptions: NSView {
     @objc private func updateControls() {
         let ordinary = !includesViewer && !preferences[ApplicationPreferences.addDICOMDIRForExport]
         custom.isEnabled = ordinary
-        encryption.isEnabled = preferences[ApplicationPreferences.encryptsExport]
+        let zip = preferences[ApplicationPreferences.encryptsExport]
+        separateArchives.isEnabled = zip
+        encryption.updateForExport(zip: zip, hasPassword: password?.isEmpty == false)
         for popup in [patient, study, series] { popup.isEnabled = ordinary && custom.state == .on }
+    }
+
+    /// The reveal button swaps the secure field for a plain one with the same
+    /// binding. While editing, the binding can still hold the previous value.
+    private var password: String? {
+        for case let field as NSTextField in legacyView.subviews where !field.isHidden {
+            if field.infoForBinding(.value)?[.observedKeyPath] as? String == "passwordForExportEncryption" {
+                return field.currentEditor()?.string ?? field.stringValue
+            }
+        }
+        return nil
+    }
+
+    @objc private func passwordChanged(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field.superview === legacyView else { return }
+        updateControls()
+    }
+
+    var packaging: DICOMExportPackage? {
+        DICOMExportPackage.fromPanel(zip: preferences[ApplicationPreferences.encryptsExport], password: password,
+                                     strongEncryption: preferences[ApplicationPreferences.strongZIPEncryption])
     }
 
     /// Persist only after the export panel is accepted. Other export flows never read this preference.

@@ -14,6 +14,50 @@ import Testing
 @testable import IsiXDatabase
 
 @Suite struct ExportPublicationTests {
+    @Test func patientArchivesGroupByIdentityAndAvoidBothDestinationsAndStagedNames() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: base) }
+        try Data([9]).write(to: base.appendingPathComponent("A.zip"))
+        let publication = try ExportPublication(directory: base.path)
+        var archives = DICOMExportArchives(perPatient: true)
+        archives.add(folder: "/work/A", patient: "first")
+        archives.add(folder: "/work/A 2", patient: "second")
+        archives.add(folder: "/work/B", patient: "first")
+        var seen: [[String]] = []
+        try archives.stage(in: publication, combinedPath: { _ in "combined.zip" }, cancelled: { false }) { folders, path in
+            seen.append(folders)
+            try Data([UInt8(seen.count)]).write(to: URL(fileURLWithPath: path))
+        }
+        #expect(seen == [["/work/A", "/work/B"], ["/work/A 2"]])
+        try publication.publish(replacing: [], cancelled: { false })
+        for (name, value) in [("A.zip", UInt8(9)), ("A 2.zip", 1), ("A 2 2.zip", 2)] {
+            #expect(try Data(contentsOf: base.appendingPathComponent(name)) == Data([value]))
+        }
+    }
+
+    @Test(arguments: [false, true]) func unfinishedPatientArchivesLeaveNoPartialBatch(cancel: Bool) throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: base) }
+        let publication = try ExportPublication(directory: base.path)
+        var archives = DICOMExportArchives(perPatient: true)
+        for name in ["A", "B", "C"] { archives.add(folder: "/work/" + name, patient: name) }
+        var started = 0
+        #expect(throws: CocoaError.self) {
+            try archives.stage(in: publication, combinedPath: { _ in "combined.zip" }, cancelled: { cancel && started == 1 }) { _, path in
+                started += 1
+                if started == 2 { throw CocoaError(.fileWriteOutOfSpace) }
+                try Data([1]).write(to: URL(fileURLWithPath: path))
+            }
+        }
+        #expect(started == (cancel ? 1 : 2))
+        publication.withdraw()
+        #expect(try files.contentsOfDirectory(atPath: base.path).isEmpty)
+    }
+
     @Test func singleFileSurvivesCancellationAndFailure() throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -716,8 +716,8 @@
 "Are you sure you want to delete this Opacity Table : '%@'?" = "이 불투명도 테이블 '%@'을(를) 삭제하시겠습니까?";
 "Are you sure you want to delete this convolution filter : '%@'" = "정말로 이 컨볼루션 필터를 삭제하시겠습니까: '%@'";
 "Are you sure you want to install" = "정말로 설치하시겠습니까?";
-"Are you sure you want to merge the selected series? It cannot be cancelled.\r\rWARNING! If you merge multiple patients, the Patient Name and ID will be identical." = "선택한 시리즈를 병합하시겠습니까? 취소 할 수 없습니다.\r\r경고! 여러 환자를 병합하면 환자 이름과 ID가 동일합니다.";
-"Are you sure you want to merge the selected studies to: \r\r%@\r\rIt cannot be cancelled.\r\rWARNING! If you merge multiple different patients, the Patient Name, ID and Study Description will be identical.\r\rYou can choose to modify the database fields only, or also change the DICOM files headers with the new values." = "선택한 검사를 다음 항목에 병합하시겠습니까? \r\r%@\r\r취소할 수 없습니다.\r\r경고! 여러 환자를 병합하는 경우 환자 이름, ID 및 검사 설명이 동일합니다.\r\r데이터베이스 필드만 수정하도록 선택하거나 DICOM 파일 헤더를 새 값으로 변경할 수도 있습니다.";
+"Merge the selected series?\r\rThis cannot be undone." = "선택한 시리즈를 병합하시겠습니까?\r\r이 작업은 실행 취소할 수 없습니다.";
+"Merge the selected studies into this study?\r\r%@\r\rThis cannot be undone.\r\rYou can update just the database or also update the DICOM file headers." = "선택한 검사를 이 검사에 병합하시겠습니까?\r\r%@\r\r이 작업은 실행 취소할 수 없습니다.\r\r데이터베이스만 업데이트하거나 DICOM 파일 헤더도 함께 업데이트할 수 있습니다.";
 "Are you sure you want to open %d windows? It's a lot of windows for this screen..." = "정말로 %d 창을 열시겠습니까? 이 화면에는 창이 너무 많아요...";
 "Are you sure you want to re-sort the series images according to this field?" = "이 필드에 따라 시리즈 영상을 재정렬하시겠습니까?";
 "Are you sure you want to rebuild this database's SQL index? This operation can take several minutes." = "이 데이터베이스의 SQL 인덱스를 다시 만드시겠습니까? 이 작업은 몇 분 걸릴 수 있습니다.";
@@ -6433,7 +6433,9 @@
 "%@ (not in the Keychain)" = "%@(키체인에 없음)";
 "%@ (expires %@)" = "%@(만료 %@)";
 "%@ (expires %@, serial number ending in %@)" = "%@(만료 %@, 일련번호 끝자리 %@)";
+"One ZIP file per patient" = "환자별로 ZIP 파일 하나씩 생성";
 "Strong encryption (AES-256)" = "강력한 암호화(AES-256)";
+"Without a password, the ZIP file will not be encrypted. Anyone with the file can read the studies." = "암호를 입력하지 않으면 ZIP 파일이 암호화되지 않습니다. 파일을 가진 사람은 누구나 검사 내용을 볼 수 있습니다.";
 "To open the ZIP file, the recipient needs IsiX or an unzip application that supports AES-256." = "ZIP 파일을 열려면 받는 사람에게 IsiX 또는 AES-256을 지원하는 압축 해제 응용 프로그램이 필요합니다.";
 "Without it, the password protects only against casual reading: there are tools that open this type of ZIP file without the password." = "이 옵션이 없으면 암호는 우연한 열람만 막아 줍니다. 이 유형의 ZIP 파일을 암호 없이 여는 도구가 있습니다.";
 "The images are encrypted with a password in this ZIP file: first, unzip this file to read the content. Use an unzip application that supports AES-256 to extract the files." = "이미지는 이 ZIP 파일에 암호로 암호화되어 있습니다. 내용을 읽으려면 먼저 이 파일의 압축을 푸십시오. 파일을 추출하려면 AES-256을 지원하는 압축 해제 응용 프로그램을 사용하십시오.";

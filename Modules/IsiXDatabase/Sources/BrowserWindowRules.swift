@@ -321,6 +321,9 @@ public protocol BrowserMenuFacts {
     /// selection (0 is the first selected row).
     func selectedType(at position: Int) -> Any?
     func selectedLocked(at position: Int) -> Any?
+    /// The selected rows resolve to distinct studies of one patient.
+    func selectedStudiesCanMerge() -> Bool
+    func selectedStudiesNeedUnification() -> Bool
     /// The database is local, read-only.
     func databaseIsLocal() -> Bool
     func databaseIsReadOnly() -> Bool
@@ -347,8 +350,8 @@ public protocol BrowserMenuFacts {
     func isListMenuItem() -> Bool
     func firstResponderIsList() -> Bool
     func firstResponderIsHistory() -> Bool
-    /// The number of selected thumbnails.
-    func selectedThumbnailCount() -> Int
+    /// The selected rows or thumbnails name distinct series of one patient.
+    func selectedSeriesCanMerge(fromThumbnails: Bool) -> Bool
     /// The menu item's tag, and the ANNOTATIONS default.
     func itemTag() -> Int
     func annotationsMode() -> Int
@@ -435,7 +438,7 @@ public enum BrowserMenuValidation {
             return Answer(enabled: facts.mainWindowIsViewer())
         } else if action == "unifyStudies:" {
             if !facts.databaseIsLocal() { return Answer(enabled: false) }
-            return Answer(enabled: facts.selectedCount() > 1)
+            return Answer(enabled: facts.selectedCount() > 1 && facts.selectedStudiesNeedUnification())
         } else if action == "regenerateAutoComments:" {
             return Answer(enabled: facts.commentsAutoFill())
         } else if action == "viewerDICOMROIsImages:" {
@@ -497,16 +500,15 @@ public enum BrowserMenuValidation {
             if containsDistantStudy { return Answer(enabled: false) }
             if !facts.databaseIsLocal() { return Answer(enabled: false) }
             let count = facts.selectedCount()
-            var onlySeries = true
-            for position in 0..<max(count, 0) where !sameText(facts.selectedType(at: position), "Series") {
-                onlySeries = false
+            let onlySeries = count > 0 && StudyMerge.mergesSeriesOnly((0..<count).lazy.map { sameText(facts.selectedType(at: $0), "Series") })
+            if onlySeries {
+                return Answer(enabled: count > 1 && facts.selectedSeriesCanMerge(fromThumbnails: false), title: .mergeSelectedSeries)
             }
-            let title: Title = onlySeries && count != 0 ? .mergeSelectedSeries : .mergeSelectedStudies
-            return Answer(enabled: count > 1, title: title)
+            return Answer(enabled: count > 1 && facts.selectedStudiesCanMerge(), title: .mergeSelectedStudies)
         } else if action == "mergeSeries:" {
             if containsDistantStudy { return Answer(enabled: false) }
             if !facts.databaseIsLocal() { return Answer(enabled: false) }
-            return Answer(enabled: facts.selectedThumbnailCount() > 1)
+            return Answer(enabled: facts.selectedSeriesCanMerge(fromThumbnails: true))
         } else if action == "annotMenu:" {
             return Answer(enabled: true, checked: facts.itemTag() == facts.annotationsMode())
         }
