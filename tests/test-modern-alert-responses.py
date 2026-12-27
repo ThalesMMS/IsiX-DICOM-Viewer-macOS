@@ -173,6 +173,7 @@ final class ThreadsManager: NSObject {
 enum SendController { static func sendControllerObjects() -> Int { 0 } }
 // No rebuild of the index is under way here; test-sql-rebuild-direct-writer.py
 // covers the wait for one.
+enum DatabaseModelUpgrade { @MainActor static let copying: Set<String> = [] }
 enum DatabaseRebuildService { @MainActor static func waitForRebuildsBeforeQuitting() -> Bool { true } }
 // No report editor is open: test-quit-report-drafts.py covers their drafts.
 enum UnsavedDrafts { @MainActor static func allowQuit(asking: Bool) -> Bool { true } }

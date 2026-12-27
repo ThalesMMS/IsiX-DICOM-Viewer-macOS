@@ -888,7 +888,16 @@ import IsiXStorage
             },
             waitForImports: { deadline in IncomingImportGate.shared.waitUntilIdle(before: deadline) },
             end: { [unowned self] in self.endQuitting() },
-            reply: { terminate in NSApp.reply(toApplicationShouldTerminate: terminate) },
+            reply: { terminate in
+                NSApp.reply(toApplicationShouldTerminate: terminate)
+                // AppKit reads the reply once the loop it waits in goes on. An
+                // alert that came up during the stops and that nobody answered
+                // holds that loop with its own, and its window is closed by
+                // now: the process stayed alive with nothing on screen. Asked
+                // again here, AppKit terminates from inside the modal loop, and
+                // what showed the alert gets no answer it could act on.
+                if terminate, NSApp.modalWindow != nil { NSApp.terminate(nil) }
+            },
             drawsImages: { draws in ImageDrawingPause.set(!draws) },
             fromMainRunLoop: { body in onMainRunLoop(body) },
             log: { message in NSLog("******** %@", message as NSString) }))
@@ -911,8 +920,19 @@ import IsiXStorage
     }
 
     /// The last step before AppKit is told to terminate.
+    ///
+    /// The windows of the application include some of AppKit's own, such as
+    /// the one drawn behind an alert, which stays listed while anything keeps
+    /// the alert. It belongs to the frame of the alert and is still marked as
+    /// released when closed: closing it here took a reference nobody had
+    /// given, and the frame, freed later in the quit, released it again and
+    /// crashed. A window with neither controller nor delegate is closed
+    /// without being released; the process is about to end.
     private func endQuitting() {
         for window in NSApp.windows {
+            if window.windowController == nil, window.delegate == nil {
+                window.isReleasedWhenClosed = false
+            }
             window.close()
         }
 

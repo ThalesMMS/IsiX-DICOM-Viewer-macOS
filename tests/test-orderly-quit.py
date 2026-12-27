@@ -144,8 +144,10 @@ DIRECT = re.compile(r'\bNSApp\s*\.\s*terminate\s*\(|\bNSApplication\s*\.\s*share
 # Each exception with its reason.
 DIRECT_ALLOWED = {
     # The one place that hands the agreed quit to AppKit, which then asks
-    # -applicationShouldTerminate: and gets the stops.
-    'Horos/Sources/ApplicationLifecycle.swift': 1,
+    # -applicationShouldTerminate: and gets the stops; and the reply after the
+    # stops, which an alert still on screen would keep AppKit from reading
+    # (test-quit-with-alert-on-screen.py).
+    'Horos/Sources/ApplicationLifecycle.swift': 2,
     # The Quit button of the alert about a database of an unknown model, while
     # a database is being opened: that may be during the launch, before the
     # application has its delegate, so there is no Quit command to send. Nothing
